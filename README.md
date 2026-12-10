@@ -54,9 +54,9 @@ No upstream source has been copied or vendored.
 
 ## Windows portable release
 
-The GitHub Actions workflow `.github/workflows/release.yml` builds a static-CRT Windows x64 CLI on Windows Server 2022 and uploads a ZIP and EXE as build artifacts. Pushing a tag that matches the Cargo version (for example `v1.0.0`) also rebuilds the pinned offline Debian image and publishes a GitHub pre-release with checksums. A normal branch or pull-request build does not publish a release. The release is marked experimental until the actual Windows 17763 boot, mount and VS Code tests pass.
+The GitHub Actions workflow `.github/workflows/release.yml` builds a static-CRT Windows x64 CLI on Windows Server 2022 and uploads a ZIP and EXE as build artifacts. Pushing a tag that matches the Cargo version (for example `v1.0.0`) publishes only the Windows EXE, portable ZIP and their SHA-256 checksums as a GitHub pre-release. The Debian guest is not built, downloaded or uploaded by GitHub Actions; its existing download link is provided in the release notes. A normal branch or pull-request build does not publish a release. The release is marked experimental until the actual Windows 17763 boot, mount and VS Code tests pass.
 
-Extract the portable ZIP, download `debian12.vhdx` alongside `open-vm-lite.exe`, and run from elevated Windows PowerShell:
+Extract the portable ZIP, use the guest image link in the GitHub release notes to download `debian12.vhdx` alongside `open-vm-lite.exe`, and run from elevated Windows PowerShell:
 
     .\open-vm-lite.exe doctor
     .\open-vm-lite.exe init --memory 512
@@ -69,4 +69,36 @@ The pinned image build script uses `guest/debian12-source.json` and `guest/debia
 
     python3 scripts/build-release-image.py --output dist/debian12.vhdx --cached-image artifacts/debian-12-generic-amd64.qcow2 --cached-packages /path/to/verified-debs
 
-GitHub Releases are used for downloadable EXE/ZIP/VHDX assets, not a container registry. No Docker image is needed. No GitHub token secret is required beyond the workflow's scoped GITHUB_TOKEN.
+New GitHub Releases publish Windows EXE/ZIP assets only; the existing Debian VHDX is reused separately. GitHub Releases are used instead of a container registry. No Docker image is needed. No GitHub token secret is required beyond the workflow's scoped GITHUB_TOKEN.
+
+
+### Troubleshooting Hyper-V initialization
+
+A running hypervisor is not sufficient: the full Hyper-V platform and PowerShell management module are required. On Windows Pro/Enterprise/Education, run the included enable-host.ps1 as Administrator and restart. Windows Home is not supported by this backend. A doctor result with virtualization/slat null means the hypervisor is already active and those firmware fields are not treated as reliable diagnostics.
+
+If an older executable failed during init after creating keys or copying the image, first confirm no OpenVMLite VM exists with Get-VM -Name OpenVMLite. If no VM exists, rename the incomplete %LOCALAPPDATA%\OpenVMLite directory to a unique backup name before retrying. Do not remove state for an existing VM.
+
+
+## Experimental native HCS probe (minimal Windows features)
+
+This diagnostic path does not use the Hyper-V management module, VMMS, WSL, or a custom VMM. It dynamically loads the system copy of ComputeCore.dll, uses HCS schema 2.1, and operates on a uniquely named disposable VM. HCS API availability does not prove that the VM can be created with VirtualMachinePlatform alone, especially on Windows build 17763.
+
+Run in elevated Windows PowerShell on a host with vmcompute already running:
+
+    .\open-vm-lite.exe doctor
+    .\open-vm-lite.exe hcs-check
+    .\open-vm-lite.exe hcs-probe --memory 256
+
+If creation succeeds, an optional storage/start probe copies the existing VHDX to a temporary path before attaching it:
+
+    .\open-vm-lite.exe hcs-probe --memory 512 --image .\debian12.vhdx --start
+
+The probe requests HCS start, reads memory properties, and terminates only its own VM. It does not configure networking, cloud-init ISO, SSH, persistent lifecycle, or prove Debian boot. It closes HCS operation and system handles; the schema requests termination when the last handle closes. It never manipulates existing WSL VMs. No VHDX is needed for the empty probe. Do not interpret started=true as guest boot verification.
+
+Offline schema validation is available on any build host:
+
+    open-vm-lite hcs-probe --schema-only --memory 256
+
+GitHub Actions tests schemas and PowerShell parsing on every Windows build. An optional workflow_dispatch input hcs_runtime_probe attempts real empty VM creation on the hosted Windows runner; missing virtualization or HCS services causes a visible failure, not a false pass. Hosted runner results are not certification for Windows 1809. The default init/start/shell commands still use the Hyper-V backend until the native HCS guest path is verified. Do not enable additional features just to run the probe if your goal is testing the existing VirtualMachinePlatform configuration.
+
+Reference: https://learn.microsoft.com/en-us/virtualization/api/hcs/reference/tutorial and https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference

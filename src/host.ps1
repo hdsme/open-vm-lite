@@ -14,6 +14,11 @@ function OwnedVM {
     if ($vm.Notes -ne $owner) { throw 'VM ownership mismatch; refusing operation' }
     $vm
 }
+function IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 function AvailableMB {
     [math]::Floor((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
 }
@@ -27,22 +32,74 @@ if ($action -eq 'doctor') {
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
     $system = Get-CimInstance Win32_ComputerSystem
     [pscustomobject]@{
+        edition = $os.Caption
         build = [int]$os.BuildNumber
         architecture = $os.OSArchitecture
         cpu = $cpu.Name
         logical_processors = $cpu.NumberOfLogicalProcessors
-        virtualization = $cpu.VirtualizationFirmwareEnabled
-        slat = $cpu.SecondLevelAddressTranslationExtensions
+        virtualization = $(if ($system.HypervisorPresent) { $null } else { $cpu.VirtualizationFirmwareEnabled })
+        slat = $(if ($system.HypervisorPresent) { $null } else { $cpu.SecondLevelAddressTranslationExtensions })
         hypervisor = $system.HypervisorPresent
         available_mb = AvailableMB
-        hyperv_cmdlets = [bool](Get-Command Get-VM -ErrorAction SilentlyContinue)
+        hyperv_cmdlets = [bool](Get-Module -ListAvailable -Name Hyper-V -ErrorAction SilentlyContinue)
+        vmms = [string](Get-Service vmms -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
+        administrator = IsAdministrator
+        hcs_dll = Test-Path "$env:windir\System32\ComputeCore.dll"
+        vmcompute = [string](Get-Service vmcompute -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
+        hns = [string](Get-Service hns -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Status)
         ssh = [bool](Get-Command ssh.exe -ErrorAction SilentlyContinue)
         ssh_keygen = [bool](Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue)
     } | ConvertTo-Json -Compress
     exit
 }
-Import-Module Hyper-V -ErrorAction Stop
+if ($action -eq 'hcs_preflight') {
+    try {
+        if (-not (IsAdministrator)) { throw 'Run as Administrator for HCS VM creation.' }
+        $os = Get-CimInstance Win32_OperatingSystem
+        if ([int]$os.BuildNumber -lt 17763 -or $os.OSArchitecture -notmatch '64') { throw 'Requires Windows x64 build 17763 or later.' }
+        if (-not (Get-CimInstance Win32_ComputerSystem).HypervisorPresent) { throw 'Windows hypervisor is not active.' }
+        if ((Get-Service vmcompute -ErrorAction Stop).Status -ne 'Running') { throw 'Host Compute Service (vmcompute) is not running.' }
+        AssertMemory ([int]$env:CS_MEMORY)
+    } catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        exit 1
+    }
+    exit 0
+}
+try {
+    if (-not (IsAdministrator)) { throw 'Run Windows PowerShell as Administrator.' }
+    if (-not (Get-Module -ListAvailable -Name Hyper-V -ErrorAction SilentlyContinue)) {
+        throw 'Hyper-V PowerShell module is missing. On Windows Pro/Enterprise/Education, enable Microsoft-Hyper-V-All and reboot. See enable-host.ps1. Windows Home is not supported by this backend.'
+    }
+    Import-Module Hyper-V -ErrorAction Stop
+    if (-not (Get-CimInstance Win32_ComputerSystem).HypervisorPresent) {
+        throw 'Windows hypervisor is not running. Enable Hyper-V and reboot.'
+    }
+    $vmms = Get-Service vmms -ErrorAction SilentlyContinue
+    if (-not $vmms -or $vmms.Status -ne 'Running') {
+        throw 'Hyper-V Virtual Machine Management service (vmms) is not running. Verify Hyper-V Platform is enabled and reboot.'
+    }
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
 switch ($action) {
+    'preflight' {
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem
+            if ([int]$os.BuildNumber -lt 17763 -or $os.OSArchitecture -notmatch '64') { throw 'Requires Windows x64 build 17763 or newer.' }
+            foreach ($command in @('ssh.exe','ssh-keygen.exe')) {
+                if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Missing $command. Enable Windows OpenSSH Client." }
+            }
+            AssertMemory ([int]$env:CS_MEMORY)
+            if (Get-VM -Name $name -ErrorAction SilentlyContinue) { throw 'VM already exists; refusing initialization.' }
+            if (Get-VMSwitch -Name $switch -ErrorAction SilentlyContinue) { throw 'Sandbox switch already exists; refusing initialization.' }
+            if ($env:CS_INTERNET -eq '1' -and (Get-NetNat -ErrorAction Stop)) { throw 'Existing WinNAT found; refusing to modify shared NAT configuration.' }
+        } catch {
+            [Console]::Error.WriteLine($_.Exception.Message)
+            exit 1
+        }
+    }
     'create' {
         $mb = [int]$env:CS_MEMORY
         AssertMemory $mb

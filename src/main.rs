@@ -1,3 +1,4 @@
+mod hcs;
 mod seed;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -25,6 +26,19 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Doctor,
+    /// Check native ComputeCore.dll exports without creating a VM.
+    HcsCheck,
+    /// Experimental ephemeral HCS VM; does not require the Hyper-V module.
+    HcsProbe {
+        #[arg(long, default_value_t = 256)]
+        memory: u32,
+        #[arg(long)]
+        image: Option<PathBuf>,
+        #[arg(long)]
+        start: bool,
+        #[arg(long)]
+        schema_only: bool,
+    },
     /// Import a prepared Debian cloud VHDX (original is never modified).
     Init {
         #[arg(long)]
@@ -207,6 +221,17 @@ fn init(home: &Path, image: &Path, memory: u32, internet: bool) -> Result<()> {
     {
         bail!("provide a prepared Debian Gen2 VHDX");
     }
+    if !image.is_file() {
+        bail!("Debian VHDX not found: {}", image.display());
+    }
+    // Fail before generating keys, touching state or copying the guest disk.
+    host(
+        "preflight",
+        &[
+            ("CS_MEMORY", &memory.to_string()),
+            ("CS_INTERNET", if internet { "1" } else { "0" }),
+        ],
+    )?;
     fs::create_dir_all(home)?;
     let home = fs::canonicalize(home)?;
     let home = PathBuf::from(home.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -366,6 +391,13 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(".open-vm-lite"));
     match cli.command {
         Action::Doctor => println!("{}", host("doctor", &[])?),
+        Action::HcsCheck => println!("{}", serde_json::to_string_pretty(&hcs::check()?)?),
+        Action::HcsProbe {
+            memory,
+            image,
+            start,
+            schema_only,
+        } => hcs::probe(memory, image.as_deref(), start, schema_only)?,
         Action::Init {
             image,
             memory,
