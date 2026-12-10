@@ -24,3 +24,8 @@ See README for mount permissions, networking, image provenance and current secur
 ## Experimental HCS diagnostics
 
 The next build includes native `hcs-check` and `hcs-probe` commands for testing ComputeCore and creating an empty disposable VM with the existing VirtualMachinePlatform setup. Run these before enabling full Hyper-V if testing minimal prerequisites. The ordinary VM lifecycle still uses the existing Hyper-V backend. See README for optional VHDX start probing and limitations.
+
+
+### HCS storage ACL fix
+
+Grant the HCS VM identity access to the temporary VHDX before starting the VM and revoke that access during cleanup. Addresses Synthetic Storage access denied (0x80070005) on Windows 10 Pro 19045. No additional Windows features or guest image download are needed. Runtime retest is pending.

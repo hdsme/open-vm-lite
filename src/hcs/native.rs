@@ -19,6 +19,7 @@ type Create =
     unsafe extern "system" fn(*const u16, *const u16, Handle, *const c_void, *mut Handle) -> Hr;
 type Wait = unsafe extern "system" fn(Handle, u32, *mut *mut u16) -> Hr;
 type Action = unsafe extern "system" fn(Handle, Handle, *const u16) -> Hr;
+use super::disk_acl::{vm_access, VmAccess};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -48,6 +49,8 @@ struct Api {
     start: Action,
     properties: Action,
     terminate: Action,
+    grant_vm_access: VmAccess,
+    revoke_vm_access: VmAccess,
 }
 impl Api {
     fn load() -> Result<Self> {
@@ -78,6 +81,8 @@ impl Api {
             start: symbol!("HcsStartComputeSystem", Action),
             properties: symbol!("HcsGetComputeSystemProperties", Action),
             terminate: symbol!("HcsTerminateComputeSystem", Action),
+            grant_vm_access: symbol!("HcsGrantVmAccess", VmAccess),
+            revoke_vm_access: symbol!("HcsRevokeVmAccess", VmAccess),
             _library: lib,
         })
     }
@@ -161,7 +166,9 @@ impl Drop for Guard<'_> {
 }
 pub fn check() -> Result<Value> {
     let _api = Api::load()?;
-    Ok(json!({"computecore_loaded":true,"required_exports_present":true,"runtime_tested":false}))
+    Ok(
+        json!({"computecore_loaded":true,"required_exports_present":true,"vm_disk_acl_exports_present":true,"runtime_tested":false}),
+    )
 }
 pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
     let api = Api::load()?;
@@ -186,8 +193,9 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
     } else {
         None
     };
-    let config = super::schema(memory, disk.as_deref())?;
+    let mut granted = false;
     let result = (|| -> Result<Value> {
+        let config = super::schema(memory, disk.as_deref())?;
         let config = wide(&serde_json::to_string(&config)?);
         let name = wide(&id);
         let op = api.operation()?;
@@ -208,6 +216,12 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
         if system.handle.is_null() {
             bail!("HCS returned a null VM handle");
         }
+        // Grant the VM-specific identity access to the disposable disk, not to
+        // the original image or its containing directory.
+        if let Some(path) = disk.as_deref() {
+            vm_access(api.grant_vm_access, "HcsGrantVmAccess", &id, path)?;
+            granted = true;
+        }
         let mut started = false;
         let mut properties = Value::Null;
         if start {
@@ -223,12 +237,19 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
             api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)?;
             properties = query?;
         }
-        Ok(json!({"probe_id":id,"created":true,"started":started,
+        Ok(
+            json!({"probe_id":id,"created":true,"started":started,"disk_access_granted":granted,
             "guest_boot_verified":false,"properties":properties,"memory_mb":memory,
-            "image_attached":disk.is_some(),"cleanup":"last handle closed"}))
+            "image_attached":disk.is_some(),"cleanup":"last handle closed"}),
+        )
     })();
     // The system and operation guards have closed before deleting the disposable image.
-    if disk.is_some() {
+    if let Some(path) = disk.as_deref() {
+        if granted {
+            if let Err(error) = vm_access(api.revoke_vm_access, "HcsRevokeVmAccess", &id, path) {
+                eprintln!("Probe disk ACL revocation: {error}; attempting deletion");
+            }
+        }
         if let Err(error) = fs::remove_dir_all(&temp) {
             eprintln!("Probe files remain at {}: {error}", temp.display());
         }

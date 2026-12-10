@@ -123,8 +123,14 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: github.ref_type == 'tag'
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref_type == 'tag' ||
+       (github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch))
     needs: windows
+    concurrency:
+      group: open-vm-lite-release-${{ needs.windows.outputs.version }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -138,13 +144,15 @@ jobs:
           name: open-vm-lite-windows-x64
           path: release
       - name: Check release assets
+        env:
+          VERSION: ${{ needs.windows.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           cd release
           sha256sum -c SHA256SUMS-windows.txt
           test -s open-vm-lite.exe
-          test -s "open-vm-lite-$GITHUB_REF_NAME-windows-x64-portable.zip"
+          test -s "open-vm-lite-v$VERSION-windows-x64-portable.zip"
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
           test ! -e debian12.vhdx
       - name: Publish versioned release
@@ -154,19 +162,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF_NAME" = "v$VERSION"
+          tag="v$VERSION"
+          # Branch builds use the Cargo version, not the branch name.
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+          else
+            # Do not let a superseded branch run overwrite the latest build.
+            head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+            if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+              echo "Skipping superseded branch build: $GITHUB_SHA"
+              exit 0
+            fi
+          fi
           assets=(
             release/open-vm-lite.exe
-            "release/open-vm-lite-$GITHUB_REF_NAME-windows-x64-portable.zip"
+            "release/open-vm-lite-$tag-windows-x64-portable.zip"
             release/SHA256SUMS-windows.txt
           )
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Update only Windows assets. Keep the existing Debian image and all other assets intact.
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file RELEASE-NOTES.md
+          # Record the actual source revision because existing version tags are not moved.
+          notes=$(mktemp)
+          trap 'rm -f "$notes"' EXIT
+          cat RELEASE-NOTES.md > "$notes"
+          printf '\n\n## Build information\n\n- Source commit: [%s](https://github.com/%s/commit/%s)\n- Workflow run: [#%s](https://github.com/%s/actions/runs/%s)\n' \
+            "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" \
+            "$GITHUB_RUN_NUMBER" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> "$notes"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Replace only Windows assets; preserve Debian VHDX, other assets and the tag.
+            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
           else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-              --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "Open VM Lite v$VERSION" \
-              --notes-file RELEASE-NOTES.md --prerelease
+            # GitHub creates the version tag at this commit if it does not already exist.
+            gh release create "$tag" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Open VM Lite $tag" \
+              --notes-file "$notes" --prerelease
           fi
