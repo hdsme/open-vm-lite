@@ -116,3 +116,8 @@ No CI guest image build/download/upload. The existing VHDX and its checksum are 
 ### HCN endpoint troubleshooting (Windows 19045)
 
 If start reports an endpoint network mismatch, keep the existing state and VHDX. The updated HCN query explicitly requests schema 2.0 and recognizes the legacy VirtualNetwork field as well as HostComputeNetwork. Missing, malformed or contradictory GUIDs still fail closed. Use open-vm-lite network-info to inspect only the recorded network and endpoint; it does not modify them. Retry start with the updated executable; an existing valid network/endpoint is reused. If necessary, down removes only verified owned resources and preserves the disk. No HNS reset or WSL network deletion is needed. Actual runtime retest is required.
+
+
+### Existing network route compatibility
+
+Windows may truncate the HCN management NIC friendly name. Open VM Lite now identifies its host adapter from the verified HCN network's management-port InterfaceGuid, resolves the Windows interface index, and excludes only that adapter's routes from overlap checks. A foreign overlapping LAN/VPN route still blocks start and is printed with its prefix, interface alias and index. Host IP setup and CIFS firewall scoping use the same GUID. Existing initialized state is reused; do not delete routes or reset HNS to work around this check.

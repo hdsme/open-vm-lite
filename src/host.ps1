@@ -65,10 +65,22 @@ function AssertManagedNetwork {
 }
 function GetSandboxAdapter {
     AssertManagedNetwork
-    $candidate = "vEthernet ($($env:CS_NETWORK))"
-    $adapter = Get-NetAdapter -Name $candidate -IncludeHidden -ErrorAction SilentlyContinue
-    if (-not $adapter) { throw "HCN host adapter not found: $candidate. Inspect Get-NetAdapter -IncludeHidden and HCN network properties." }
-    $adapter
+    if (-not $env:CS_INTERFACE_GUID) { throw 'Missing verified HCN management interface GUID.' }
+    $guid = [guid]::Parse($env:CS_INTERFACE_GUID)
+    $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction Stop | Where-Object {
+        $_.InterfaceGuid -and ([guid]$_.InterfaceGuid -eq $guid)
+    })
+    if ($adapters.Count -gt 1) { throw "Ambiguous HCN management interface: $guid" }
+    if ($adapters.Count -eq 1) { return $adapters[0] }
+}
+function GetSandboxAdapterReady {
+    $adapter = $null
+    for ($i=0;$i -lt 40;$i++) {
+        $adapter = GetSandboxAdapter
+        if ($adapter) { return $adapter }
+        Start-Sleep -Milliseconds 250
+    }
+    throw "HCN management adapter not found: $env:CS_INTERFACE_GUID. Run network-info and Get-NetAdapter -IncludeHidden."
 }
 function PrefixOverlap([string]$cidr) {
     # Reject overlapping non-default IPv4 routes, including VPNs.
@@ -88,6 +100,15 @@ function PrefixOverlap([string]$cidr) {
     }
     return $true
 }
+function AssertNoRouteConflict($adapter) {
+    $existing = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+        (-not $adapter -or $_.InterfaceIndex -ne $adapter.ifIndex) -and (PrefixOverlap $_.DestinationPrefix)
+    })
+    if ($existing.Count -gt 0) {
+        $detail = ($existing | ForEach-Object { "$($_.DestinationPrefix) via $($_.InterfaceAlias) (ifIndex=$($_.InterfaceIndex))" }) -join '; '
+        throw "Sandbox subnet $prefix overlaps an existing Windows route: $detail. Refusing to change it."
+    }
+}
 try {
     AssertAdmin
     switch ($action) {
@@ -102,11 +123,9 @@ try {
                 if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Missing $command; enable Windows OpenSSH Client." }
             }
             AssertManagedNetwork
-            $expectedAlias = "vEthernet ($($env:CS_NETWORK))"
-            $existing = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
-                $_.InterfaceAlias -ne $expectedAlias -and (PrefixOverlap $_.DestinationPrefix)
-            }
-            if ($existing) { throw 'Sandbox subnet 192.168.230.0/24 overlaps an existing Windows route. Refusing to change it.' }
+            $adapter = $null
+            if ($env:CS_INTERFACE_GUID) { $adapter = GetSandboxAdapterReady }
+            AssertNoRouteConflict $adapter
             if ($env:CS_INTERNET -eq '1') {
                 $other = Get-NetNat -ErrorAction Stop | Where-Object Name -ne $env:CS_NETWORK
                 if ($other) { throw 'Existing WinNAT found; refusing to modify shared NAT configuration.' }
@@ -114,13 +133,8 @@ try {
         }
         'network_host' {
             AssertManagedNetwork
-            $adapter = $null
-            for ($i=0;$i -lt 40;$i++) {
-                $adapter = Get-NetAdapter -Name "vEthernet ($($env:CS_NETWORK))" -IncludeHidden -ErrorAction SilentlyContinue
-                if ($adapter) { break }
-                Start-Sleep -Milliseconds 250
-            }
-            if (-not $adapter) { $adapter = GetSandboxAdapter }
+            $adapter = GetSandboxAdapterReady
+            AssertNoRouteConflict $adapter
             $conflict = Get-NetIPAddress -IPAddress $hostIp -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object InterfaceIndex -ne $adapter.ifIndex
             if ($conflict) { throw "Host IP $hostIp is assigned on a different adapter." }
             $ip = Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -IPAddress $hostIp -AddressFamily IPv4 -ErrorAction SilentlyContinue
@@ -144,7 +158,7 @@ try {
             }
         }
         'share' {
-            $adapter = GetSandboxAdapter
+            $adapter = GetSandboxAdapterReady
             $share = $env:CS_SHARE
             if (-not $share.StartsWith("$($env:CS_NETWORK)-")) { throw 'Invalid managed share' }
             $account = $env:CS_ACCOUNT

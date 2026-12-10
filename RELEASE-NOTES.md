@@ -29,3 +29,8 @@ Do not enable Hyper-V-All or WSL for this backend. The included enable-host.ps1 
 ### HCN endpoint compatibility fix
 
 Request HCN property schema 2.0 explicitly, recognize legacy VirtualNetwork network linkage without weakening GUID validation, add read-only network-info diagnostics, and skip irrelevant NAT cleanup for offline sandboxes. Existing state is retained. Windows runtime retest is pending.
+
+
+### HCN host adapter compatibility fix
+
+Resolve the owned HCN management NIC by InterfaceGuid instead of its potentially truncated friendly name. Permit the sandbox's own routes during repeated start, reject foreign overlaps with specific diagnostics, and use the same resolved NIC for host IP setup and CIFS firewall rules. Retains existing sandbox state. Adds mocked route regression tests to Windows CI.

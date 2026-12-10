@@ -433,10 +433,15 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
             .unwrap_or(0)
             + 1
     );
+    let adapter_guid = runtime::adapter_guid(&s)?;
+    if adapter_guid.is_empty() {
+        bail!("HCN management interface missing");
+    }
     host(
         "share",
         &[
             ("CS_NETWORK", &s.network.name),
+            ("CS_INTERFACE_GUID", &adapter_guid),
             ("CS_SHARE", &share),
             ("CS_ACCOUNT", &account),
             ("CS_SOURCE", source.to_str().context("source path")?),

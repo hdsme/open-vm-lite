@@ -18,11 +18,31 @@ pub fn identity(internet: bool) -> Result<(String, hcs::network::Network)> {
         bail!("HCS runtime requires Windows")
     }
 }
+pub fn adapter_guid(s: &State) -> Result<String> {
+    #[cfg(windows)]
+    {
+        Ok(hcs::network::host_interface(&s.network)?.unwrap_or_default())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        bail!("HCN runtime requires Windows")
+    }
+}
 pub fn net_host(action: &str, s: &State) -> Result<String> {
+    let guid = if matches!(action, "network_preflight" | "network_host") {
+        adapter_guid(s)?
+    } else {
+        String::new()
+    };
+    if action == "network_host" && guid.is_empty() {
+        bail!("HCN management interface missing");
+    }
     host(
         action,
         &[
             ("CS_NETWORK", &s.network.name),
+            ("CS_INTERFACE_GUID", &guid),
             ("CS_INTERNET", if s.network.internet { "1" } else { "0" }),
         ],
     )

@@ -53,6 +53,48 @@ fn query_schema() -> &'static str {
     r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#
 }
 
+// HCN owns the management port; Windows may truncate or rename its adapter.
+#[cfg(any(windows, test))]
+fn management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
+    use anyhow::{bail, Context};
+    let id = v["ID"].as_str().unwrap_or("").trim_matches(['{', '}']);
+    if !id.eq_ignore_ascii_case(&n.network_id)
+        || v["Name"] != n.name
+        || v["Owner"] != n.name
+        || v["Type"] != "Internal"
+    {
+        bail!("HCN management adapter: network ownership mismatch");
+    }
+    let Some(allocators) = v
+        .pointer("/Health/Extra/Resources/Allocators")
+        .and_then(Value::as_array)
+    else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    for a in allocators {
+        if a["ManagementPort"] != true || a["Tag"] != "Host Vnic" {
+            continue;
+        }
+        let guid = a["InterfaceGuid"]
+            .as_str()
+            .context("HCN management port lacks InterfaceGuid")?
+            .trim_matches(['{', '}']);
+        if !valid_guid(guid) {
+            bail!("Invalid HCN management interface GUID: {guid}");
+        }
+        let normalized = guid.to_ascii_lowercase();
+        if !ids.contains(&normalized) {
+            ids.push(normalized);
+        }
+    }
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(ids.pop()),
+        _ => bail!("Multiple HCN management interfaces; refusing ambiguous adapter selection"),
+    }
+}
+
 impl Network {
     pub fn valid(&self) -> bool {
         valid_guid(&self.network_id)
@@ -391,6 +433,24 @@ mod windows {
         }
         Ok(())
     }
+    pub fn host_interface(n: &Network) -> Result<Option<String>> {
+        let a = Api::load()?;
+        let Some(h) = a.open(&Guid::parse(&n.network_id)?, false)? else {
+            return Ok(None);
+        };
+        // The management port can appear asynchronously after creation.
+        for _ in 0..40 {
+            let v = a.query(&h, false)?;
+            if let Some(guid) = management_interface(&v, n)? {
+                return Ok(Some(guid));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        bail!(
+            "HCN network {} exists but has no verified management interface; run network-info",
+            n.name
+        )
+    }
     pub fn inspect(n: &Network) -> Result<Value> {
         let a = Api::load()?;
         let network = a
@@ -409,12 +469,55 @@ mod windows {
     }
 }
 #[cfg(windows)]
-pub use windows::{check, ensure, exists, inspect, new_id, new_network, remove};
+pub use windows::{check, ensure, exists, host_interface, inspect, new_id, new_network, remove};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const NID: &str = "abcdef12-3456-4789-8123-abcdef123456";
+    fn fixture() -> (Network, Value) {
+        let n = Network {
+            network_id: NID.into(),
+            endpoint_id: "faa0c1ae-a47c-4ade-bbb3-9c489df14182".into(),
+            name: "OpenVMLite-abcdef12".into(),
+            internet: false,
+        };
+        let v = json!({"ID":NID,"Name":n.name,"Owner":n.name,"Type":"Internal","Health":{"Extra":{"Resources":{"Allocators":[
+            {"ManagementPort":true,"Tag":"Host Vnic","NicFriendlyName":"OpenVMLite-abcd",
+             "InterfaceGuid":"FF4873BB-2079-469A-B200-6B23BF8D0905"},
+            {"ManagementPort":false,"Tag":"Guest Vnic","InterfaceGuid":"faa0c1ae-a47c-4ade-bbb3-9c489df14182"}
+        ]}}}});
+        (n, v)
+    }
+    #[test]
+    fn management_guid_ignores_truncated_adapter_name() {
+        let (n, v) = fixture();
+        assert_eq!(
+            management_interface(&v, &n).unwrap().as_deref(),
+            Some("ff4873bb-2079-469a-b200-6b23bf8d0905")
+        );
+    }
+    #[test]
+    fn management_guid_rejects_foreign_or_ambiguous_network() {
+        let (n, mut v) = fixture();
+        v["Owner"] = "WSL".into();
+        assert!(management_interface(&v, &n).is_err());
+        v["Owner"] = n.name.clone().into();
+        v.pointer_mut("/Health/Extra/Resources/Allocators")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"ManagementPort":true,"Tag":"Host Vnic","InterfaceGuid":n.endpoint_id}));
+        assert!(management_interface(&v, &n).is_err());
+    }
+    #[test]
+    fn management_guid_absent_or_malformed_is_not_trusted() {
+        let (n, mut v) = fixture();
+        v["Health"]["Extra"]["Resources"]["Allocators"][0]["InterfaceGuid"] = "invalid".into();
+        assert!(management_interface(&v, &n).is_err());
+        v["Health"]["Extra"]["Resources"]["Allocators"] = json!([]);
+        assert_eq!(management_interface(&v, &n).unwrap(), None);
+    }
     #[test]
     fn query_uses_explicit_hcn_v2() {
         let v: Value = serde_json::from_str(query_schema()).unwrap();
