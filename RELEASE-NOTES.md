@@ -44,3 +44,18 @@ Remove optional CPU scheduling fields from the default one-vCPU VM configuration
 ### HCN endpoint lifecycle fix
 
 Windows 19045 diagnostics isolated legacy CPU scheduling (ERROR_NOT_CAPABLE) and endpoint reuse (HCN_E_ENDPOINT_ALREADY_ATTACHED). Refresh the verified owned endpoint on stopped VM start; use unique endpoints and per-case deletion for NIC diagnostics; add a combined persistent create profile. Retain the existing network, state and VHDX. Windows runtime retest is required.
+
+
+### Debian guest provisioning diagnostics
+
+Debian 12 boot, serial login and SSH service startup observed on Windows 19045. Offline firstboot package installation failed and blocked cloud-final; exact install error is pending guest journal. Correct new seed sudo schema, add shell --recovery and fail-fast provisioning diagnostics. Future guest image source makes firstboot a soft dependency of cloud-final; existing VHDX unchanged.
+
+
+### Offline package installer correction
+
+Guest serial login, sudo and eth0 address verified on Windows 19045. The firstboot journal confirmed APT internal local archive pathname failure. Use direct dpkg installation with absolute paths and audit the result before marking readiness. New init embeds the fixed installer in cloud-init write_files, allowing reuse of the published Debian VHDX. Existing sandbox state/seed are untouched; repair a running guest in place as documented. Actual package installation retest is still required.
+
+
+### Clean-init regression coverage
+
+Direct dpkg installation of all 11 packages succeeded on the running Debian guest. New seed ISO generation is covered for SSH-only and serial-login; both were validated against the image's cloud-init 22.4.2 schema. Added rootless offline installer regressions to CI and expanded the real Windows smoke script to verify schema, cloud-init, dpkg audit, guest tools, SSH and restart persistence. No new VHDX required. Full fresh Windows init/boot still needs runtime verification.

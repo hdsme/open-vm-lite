@@ -143,3 +143,33 @@ Keep that terminal open; use shell/exec/stop in another elevated terminal. Foreg
 ### Endpoint already attached (0x803B0014)
 
 The Windows 19045 matrix confirmed baseline, ISO, COM1, NIC and baseline persistence create successfully. Legacy CPU scheduling failed with ERROR_NOT_CAPABLE; subsequent combined profiles failed with HCN_E_ENDPOINT_ALREADY_ATTACHED, consistent with reuse of an attached endpoint. This build recreates only the sandbox's recorded endpoint before starting a stopped VM; it validates endpoint ID, owner, name and network linkage before deletion, keeps the network and management interface, and waits for deletion. Do not run concurrent lifecycle commands. Diagnostic NIC cases now get separate temporary endpoint IDs, are cleaned up individually, and include a combined persistent case. The original endpoint is released before diagnostics and recreated on the next start. If cleanup fails the test stops and reports the affected IDs; never reset HNS or delete unrelated endpoints. The previous CPU scheduling cap remains disabled. Actual combined boot remains unverified.
+
+
+### Guest boot succeeds but offline package installation fails
+
+Debian boot to multi-user target, serial login and SSH service startup were observed on Windows 19045. The firstboot package service then failed, blocking cloud-final on the existing image. Use console --interactive or, with the updated executable and working pinned SSH, shell --recovery to inspect the live guest without requiring /workspace or installed Git/CIFS:
+
+    sudo journalctl -u codesandbox-firstboot.service -b --no-pager -n 100
+    sudo cloud-init schema --system
+    df -h /
+    ip -br addr
+
+Do not share passwords/private keys in logs. The existing image package dependency set passed a host-side APT simulation against its dpkg database; the guest journal subsequently confirmed APT failed with an internal non-absolute local archive pathname error. New init seeds use a scalar sudo rule (cloud-init 22.4.2 schema). Existing seed ISO is not changed. Future image rebuilds use Wants rather than Requires for firstboot: cloud-final may provision the workspace even when packages fail; normal start/exec readiness still checks guest tools. This source change does not alter the already-released VHDX. The updated CLI fails early on a failed package/cloud-final unit and provides an authenticated recovery shell.
+
+
+### Repair the existing guest without replacing VHDX
+
+The real Windows 19045 guest reached the Debian serial shell, accepted developer login and sudo, and assigned eth0 192.168.230.2/24. Its firstboot journal reported APT internal error "Pathname to install is not absolute" for a staged local archive. This is not a dependency resolution or disk capacity failure. The updated firstboot script invokes dpkg with absolute archive paths, checks dpkg --audit and only marks readiness after Git and CIFS are installed. New init seeds embed the revised installer in write_files, so the old released VHDX can still be used. The existing guest and existing seed ISO are not modified by updating the EXE.
+
+For the running guest, use console --interactive or authenticated shell --recovery. Run sudo dpkg -i /usr/local/share/codesandbox/packages/*.deb; verify git --version, /sbin/mount.cifs -V and empty sudo dpkg --audit. Only on success create /var/lib/codesandbox/packages-ready, reset the failed service states, and start cloud-final.service. Verify sudo cloud-init status --long, /workspace and SSH. If dpkg reports an error, retain the logs and do not create the marker. Do not run cloud-init clean or reset SSH keys for the old sudo schema warning.
+
+
+### Clean init regression after the guest provisioning fix
+
+The Windows guest manually installed all 11 staged packages successfully with dpkg. The fresh-init seed now contains the tested replacement installer and a schema-correct scalar sudo rule. The production seed renderer was tested in both SSH-only and serial-login modes against cloud-init 22.4.2's schema extracted from the pinned Debian guest, and its generated Joliet ISO contents were verified. The Linux CI job runs rootless mocked installer tests (success, repeat run, missing files, failed dpkg, failed package audit); release depends on those tests and the Windows build.
+
+To test from the beginning, first gracefully stop and run down on the previous sandbox to free its fixed subnet. Keep its state/disk intact. Download the updated EXE and run the portable smoke script as Administrator:
+
+    .\smoke-hcs.ps1 -Exe .\open-vm-lite.exe -Image .\debian12.vhdx -SerialLogin
+
+It creates a fresh unique state directory, boots from the unchanged release image, checks the exact seed schema inside the guest, verifies cloud-init, package audit, workspace, Git/CIFS, pinned SSH, persistence after stop/start, and down. It retains test state after cleanup and prints its location. Do not paste the generated serial password or seed files into logs. The full Windows runtime smoke test must still be run on the Windows host; static and mock checks are not substitutes.

@@ -100,7 +100,11 @@ enum Action {
         interactive: bool,
     },
     Stats,
-    Shell,
+    Shell {
+        /// Connect with pinned SSH keys even if cloud-init/package provisioning failed.
+        #[arg(long)]
+        recovery: bool,
+    },
     Exec {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -258,15 +262,17 @@ fn wait_ready(home: &Path) -> Result<()> {
     // Initial provisioning may install staged Debian packages on slow hosts.
     let until = Instant::now() + Duration::from_secs(720);
     loop {
-        if ssh(home)
+        let status = ssh(home)
             .arg(format!("developer@{GUEST}"))
-            .arg("test -f /var/lib/cloud/instance/boot-finished && test -d /workspace && command -v git >/dev/null && test -x /sbin/mount.cifs")
+            .arg("if systemctl is-failed --quiet codesandbox-firstboot.service || systemctl is-failed --quiet cloud-final.service; then exit 42; fi; test -f /var/lib/cloud/instance/boot-finished && test -f /var/lib/codesandbox/packages-ready && test -d /workspace && command -v git >/dev/null && test -x /sbin/mount.cifs")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?
-            .success()
-        {
+            .status()?;
+        if status.success() {
             return Ok(());
+        }
+        if status.code() == Some(42) {
+            bail!("Authenticated SSH works, but guest provisioning failed. VM remains running; use shell --recovery or console --interactive and inspect journalctl -u codesandbox-firstboot.service -b.");
         }
         if Instant::now() >= until {
             bail!("SSH/cloud-init not ready; VM remains available. Check open-vm-lite console and stats");
@@ -364,11 +370,7 @@ fn init(
     let server = pubkey(&home.join("host_ed25519.pub"))?;
     fs::write(home.join("known_hosts"), format!("{GUEST} {server}\n"))?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
-    let mut user_data = format!("#cloud-config\nusers:\n  - name: developer\n    shell: /bin/bash\n    uid: 1000\n    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n    lock_passwd: true\n    ssh_authorized_keys: ['{client}']\nssh_pwauth: false\ndisable_root: true\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{}\n  ed25519_public: '{server}'\nwrite_files:\n  - path: /etc/ssh/sshd_config.d/00-sandbox.conf\n    content: |\n      PasswordAuthentication no\n      PermitRootLogin no\n      AllowAgentForwarding no\n      X11Forwarding no\nruncmd:\n  - [mkdir, -p, /workspace]\n  - [chown, 'developer:developer', /workspace]\n  - [systemctl, restart, ssh]\n", private.lines().map(|l| format!("    {l}\n")).collect::<String>());
-    if let Some(ref password) = password {
-        user_data = user_data.replace("lock_passwd: true", "lock_passwd: false");
-        user_data.push_str(&format!("chpasswd:\n  expire: false\n  users:\n    - name: developer\n      password: '{password}'\n      type: text\n"));
-    }
+    let user_data = guest_user_data(&client, &server, &private, password.as_deref())?;
     let net = format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{GUEST}/24']\n{}", if internet { "    routes:\n      - to: default\n        via: 192.168.230.1\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n" } else { "" });
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
@@ -393,6 +395,37 @@ fn init(
         eprintln!("Save this credential securely. It is present in the ACL-restricted seed ISO and guest cloud-init data; SSH password auth stays disabled.");
     }
     Ok(())
+}
+// Render the exact same seed configuration in init and offline tests.
+fn guest_user_data(
+    client: &str,
+    server: &str,
+    private: &str,
+    password: Option<&str>,
+) -> Result<String> {
+    let mut user_data = format!("#cloud-config\nusers:\n  - name: developer\n    shell: /bin/bash\n    uid: 1000\n    sudo: 'ALL=(ALL) NOPASSWD:ALL'\n    lock_passwd: true\n    ssh_authorized_keys: ['{client}']\nssh_pwauth: false\ndisable_root: true\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{}\n  ed25519_public: '{server}'\nwrite_files:\n  - path: /etc/ssh/sshd_config.d/00-sandbox.conf\n    content: |\n      PasswordAuthentication no\n      PermitRootLogin no\n      AllowAgentForwarding no\n      X11Forwarding no\nruncmd:\n  - [mkdir, -p, /workspace]\n  - [chown, 'developer:developer', /workspace]\n  - [systemctl, restart, ssh]\n", private.lines().map(|l| format!("    {l}\n")).collect::<String>());
+    // Override the staged installer on existing release images at first boot.
+    // No guest image rebuild is required for newly initialized sandboxes.
+    let installer = include_str!("../guest/firstboot.sh");
+    user_data = with_guest_installer(&user_data, installer)?;
+    if let Some(password) = password {
+        user_data = user_data.replace("lock_passwd: true", "lock_passwd: false");
+        user_data.push_str(&format!("chpasswd:\n  expire: false\n  users:\n    - name: developer\n      password: '{password}'\n      type: text\n"));
+    }
+    Ok(user_data)
+}
+fn with_guest_installer(config: &str, installer: &str) -> Result<String> {
+    let (before, after) = config
+        .split_once("\nruncmd:\n")
+        .context("cloud-init template is missing runcmd")?;
+    if !before.contains("\nwrite_files:\n") {
+        bail!("cloud-init template is missing write_files");
+    }
+    let content = installer
+        .lines()
+        .map(|line| format!("      {line}\n"))
+        .collect::<String>();
+    Ok(format!("{before}\n  - path: /usr/local/share/codesandbox/firstboot.sh\n    owner: root:root\n    permissions: '0755'\n    content: |\n{content}runcmd:\n{after}"))
 }
 fn validate_target(target: &str) -> Result<()> {
     // Only explicit descendants of /workspace or /mnt; never system paths.
@@ -602,19 +635,30 @@ fn main() -> Result<()> {
                 runtime::console(&s, seconds)?;
             }
         }
-        Action::Shell => {
+        Action::Shell { recovery } => {
             let s = state(&home)?;
             if s.console_only {
                 runtime::start(&home, &s, 0, false, true)?;
                 runtime::interactive(&s)?;
                 return Ok(());
             }
-            ready(&home)?;
+            if recovery {
+                // Recovery is intentionally limited to the already-running VM.
+                if runtime::status(&s)?["State"] != "Running" {
+                    bail!("VM is not running; start --no-wait first");
+                }
+            } else {
+                ready(&home)?;
+            }
             checked(
                 ssh(&home)
                     .arg("-tt")
                     .arg(format!("developer@{GUEST}"))
-                    .arg("cd /workspace && exec bash -l"),
+                    .arg(if recovery {
+                        "cd /workspace 2>/dev/null || cd ~; exec bash -l"
+                    } else {
+                        "cd /workspace && exec bash -l"
+                    }),
             )?;
         }
         Action::Exec { args } => {
@@ -699,7 +743,73 @@ mod tests {
         assert_eq!(quote("a'b"), "'a'\\''b'");
     }
     #[test]
+    fn seed_overrides_legacy_offline_installer() {
+        let template = "#cloud-config\nwrite_files:\n  - path: /etc/example\n    content: example\nruncmd:\n  - [true]\n";
+        let result = with_guest_installer(template, include_str!("../guest/firstboot.sh")).unwrap();
+        assert!(result.contains("    permissions: '0755'\n    content: |\n      #!/bin/sh"));
+        assert!(result.contains("      dpkg --install \"$@\""));
+        assert!(result.contains("\nruncmd:\n  - [true]"));
+        assert_eq!(result.matches("\nwrite_files:\n").count(), 1);
+        assert!(with_guest_installer("#cloud-config\nruncmd:\n", "").is_err());
+    }
+    #[test]
+    fn fresh_init_seed_fixture() {
+        // Deliberately fake credentials. This is the production template, not user data.
+        let client = "ssh-ed25519 AAAATESTCLIENT";
+        let server = "ssh-ed25519 AAAATESTSERVER";
+        let private =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nTESTONLY\n-----END OPENSSH PRIVATE KEY-----\n";
+        for (name, password) in [
+            ("ssh-only", None),
+            ("serial-login", Some("fixture-only-password")),
+        ] {
+            let user = guest_user_data(client, server, private, password).unwrap();
+            assert!(user.contains("sudo: 'ALL=(ALL) NOPASSWD:ALL'"));
+            assert!(user.contains("ssh_pwauth: false"));
+            assert_eq!(
+                user.matches("  - path: /usr/local/share/codesandbox/firstboot.sh")
+                    .count(),
+                1
+            );
+            assert_eq!(user.contains("chpasswd:"), password.is_some());
+            let iso = seed::build(
+                &user,
+                "instance-id: fixture\nlocal-hostname: open-vm-lite\n",
+                "version: 2\nethernets: {}\n",
+            )
+            .unwrap();
+            // Extract user-data using the Joliet directory record, not an arbitrary byte search.
+            let dir = &iso[24 * 2048..25 * 2048];
+            let mut at = 0;
+            let mut actual = None;
+            while dir[at] != 0 {
+                let rec = &dir[at..at + dir[at] as usize];
+                let name_len = rec[32] as usize;
+                let filename = rec[33..33 + name_len]
+                    .chunks_exact(2)
+                    .map(|v| u16::from_be_bytes([v[0], v[1]]))
+                    .collect::<Vec<_>>();
+                if String::from_utf16_lossy(&filename) == "user-data" {
+                    let lba = u32::from_le_bytes(rec[2..6].try_into().unwrap()) as usize;
+                    let len = u32::from_le_bytes(rec[10..14].try_into().unwrap()) as usize;
+                    actual = Some(&iso[lba * 2048..lba * 2048 + len]);
+                    break;
+                }
+                at += rec.len();
+            }
+            assert_eq!(actual, Some(user.as_bytes()));
+            // Optional fixture export for validation against the exact Debian schema.
+            if let Some(path) = std::env::var_os("OVML_TEST_SEED_DIR") {
+                let path = PathBuf::from(path);
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join(format!("{name}.yaml")), user).unwrap();
+                fs::write(path.join(format!("{name}.iso")), iso).unwrap();
+            }
+        }
+    }
+    #[test]
     fn cli_parse() {
         assert!(Cli::try_parse_from(["open-vm-lite", "exec", "python", "--version"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "shell", "--recovery"]).is_ok());
     }
 }
