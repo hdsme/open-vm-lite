@@ -59,7 +59,7 @@ start waits up to 720 seconds for authenticated SSH, cloud-init boot-finished, /
 
 State lives in %LOCALAPPDATA%\OpenVMLite-HCS (new location to avoid old Hyper-V state). Use --home or OPEN_VM_LITE_HOME consistently for a separate sandbox. Do not delete state while its VM exists. Init copies the image once and generates a NoCloud seed ISO with a pinned SSH host key. State and keys are ACL restricted. Existing legacy state is never automatically migrated or deleted. A failed init may leave a partial directory; inspect and rename it before retrying.
 
-Fixed guest RAM: 256–2048 MiB, default 512 MiB, one vCPU with requested 70% cap. Startup checks guest RAM + 1152 MiB free host RAM. No idle shutdown, live resize or disk quota yet. For VS Code Remote use at least 1024 MiB if host RAM allows. The current image has a small 3 GiB virtual disk; larger coding workloads need a separately enlarged/prepared image.
+Fixed guest RAM: 256–2048 MiB, default 512 MiB, one vCPU (no optional CPU scheduling cap in compatibility mode). Startup checks guest RAM + 1152 MiB free host RAM. No idle shutdown, live resize or disk quota yet. For VS Code Remote use at least 1024 MiB if host RAM allows. The current image has a small 3 GiB virtual disk; larger coding workloads need a separately enlarged/prepared image.
 
 ## Host source directory mount
 
@@ -121,3 +121,20 @@ If start reports an endpoint network mismatch, keep the existing state and VHDX.
 ### Existing network route compatibility
 
 Windows may truncate the HCN management NIC friendly name. Open VM Lite now identifies its host adapter from the verified HCN network's management-port InterfaceGuid, resolves the Windows interface index, and excludes only that adapter's routes from overlap checks. A foreign overlapping LAN/VPN route still blocks start and is printed with its prefix, interface alias and index. Host IP setup and CIFS firewall scoping use the same GUID. Existing initialized state is reused; do not delete routes or reset HNS to work around this check.
+
+
+### HCS ERROR_NOT_CAPABLE (0x80070307)
+
+Windows 19045 reported HcsCreateComputeSystem failure with the previous full VM schema after HCN initialization. The error does not identify the unsupported field; CPU scheduling, ISO, serial, NIC and handle lifetime are separate capabilities. This build removes optional CPU scheduling from the default one-vCPU schema and treats SYSTEM_ALREADY_STOPPED during cleanup as an idempotent success.
+
+Try start again. If the create error persists, run:
+
+    .\open-vm-lite.exe hcs-diagnose
+
+The diagnostic uses one disposable copy of linux.vhdx in the ACL-restricted sandbox directory and a credential-free NoCloud ISO. It creates but never starts a VM, testing the baseline, COM1, ISO, verified existing NIC (if available), legacy CPU scheduling, combined foreground (with and without COM1), and persistence separately. Each case uses a unique ID and closes its handles before the next test; a cleanup failure stops the matrix and retains the diagnostic files. It does not alter the original guest disk, reset HNS or remove other networks. Close any concurrent Open VM Lite commands while testing.
+
+If persistent_handle fails and combined_foreground succeeds:
+
+    .\open-vm-lite.exe start --foreground --boot-timeout 90
+
+Keep that terminal open; use shell/exec/stop in another elevated terminal. Foreground uses ShouldTerminateOnLastHandleClosed=true, which matched the earlier successful probe. Closing the last HCS handle forcibly terminates the VM; prefer graceful stop. If only the no-serial profile succeeds, try start --foreground --no-serial (for a networked sandbox), and use SSH rather than COM1. These are compatibility modes, not confirmed Windows runtime fixes yet. If ISO or NIC creation fails, the diagnostic will identify the remaining blocker.

@@ -22,6 +22,43 @@ type Wait = unsafe extern "system" fn(Handle, u32, *mut *mut u16) -> Hr;
 type Action = unsafe extern "system" fn(Handle, Handle, *const u16) -> Hr;
 use super::disk_acl::{vm_access, VmAccess};
 
+const ALREADY_STOPPED: u32 = 0x80370110;
+const NOT_FOUND: u32 = 0x8037010E;
+const NOT_CAPABLE: u32 = 0x80070307;
+
+#[derive(Debug)]
+struct HcsError {
+    stage: String,
+    phase: &'static str,
+    hr: u32,
+    document: String,
+}
+impl std::fmt::Display for HcsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.hr {
+            NOT_CAPABLE => "ERROR_NOT_CAPABLE (requested capability unavailable)",
+            ALREADY_STOPPED => "HCS_E_SYSTEM_ALREADY_STOPPED",
+            NOT_FOUND => "HCS_E_SYSTEM_NOT_FOUND",
+            _ => "HCS/Windows error",
+        };
+        write!(
+            f,
+            "{} {} failed: HRESULT 0x{:08X} ({reason})",
+            self.stage, self.phase, self.hr
+        )?;
+        if !self.document.is_empty() {
+            write!(f, "; {}", self.document)?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for HcsError {}
+fn code(e: &anyhow::Error) -> Option<u32> {
+    e.downcast_ref::<HcsError>().map(|e| e.hr)
+}
+fn stopped(e: &anyhow::Error) -> bool {
+    matches!(code(e), Some(ALREADY_STOPPED | NOT_FOUND))
+}
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
@@ -103,10 +140,13 @@ impl Api {
     }
     fn complete(&self, op: &Guard<'_>, stage: &str, initial: Hr) -> Result<Value> {
         if initial < 0 {
-            bail!(
-                "{stage} submission failed: HRESULT 0x{:08X}",
-                initial as u32
-            );
+            return Err(HcsError {
+                stage: stage.into(),
+                phase: "submission",
+                hr: initial as u32,
+                document: String::new(),
+            }
+            .into());
         }
         let mut document = ptr::null_mut();
         let result = unsafe { (self.wait)(op.handle, 60_000, &mut document) };
@@ -124,10 +164,13 @@ impl Api {
             }
         };
         if result < 0 {
-            bail!(
-                "{stage} completion failed: HRESULT 0x{:08X}; {text}",
-                result as u32
-            );
+            return Err(HcsError {
+                stage: stage.into(),
+                phase: "completion",
+                hr: result as u32,
+                document: text,
+            }
+            .into());
         }
         Ok(serde_json::from_str(&text).unwrap_or({
             if text.is_empty() {
@@ -136,6 +179,12 @@ impl Api {
                 Value::String(text)
             }
         }))
+    }
+    fn terminate_if_present(&self, system: &Guard<'_>) -> Result<()> {
+        match self.call(system, "HcsTerminateComputeSystem", self.terminate, None) {
+            Err(e) if stopped(&e) => Ok(()),
+            result => result.map(|_| ()),
+        }
     }
     fn call(
         &self,
@@ -249,7 +298,7 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool, boot_timeout: u32) 
                 Some(r#"{"PropertyTypes":["Memory"]}"#),
             );
             // Always attempt explicit termination of our own disposable VM.
-            api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)?;
+            api.terminate_if_present(&system)?;
             properties = query?;
         }
         Ok(
@@ -321,8 +370,13 @@ pub fn start_persistent(
     disk: &Path,
     seed: &Path,
     network: Option<&super::network::Network>,
-    boot_timeout: u32,
+    options: super::StartOptions,
 ) -> Result<()> {
+    let super::StartOptions {
+        boot_timeout,
+        foreground,
+        serial,
+    } = options;
     let api = Api::load()?;
     if let Some((_h, p)) = api.open_owned(id)? {
         if p["State"] == "Running" {
@@ -333,7 +387,12 @@ pub fn start_persistent(
             p["State"]
         );
     }
-    let doc = super::persistent_schema(memory, disk, seed, id, network)?;
+    let mut doc = super::persistent_schema(memory, disk, seed, id, network)?;
+    super::configure_lifetime(&mut doc, foreground, serial);
+    eprintln!(
+        "Creating HCS VM: foreground={foreground}, serial={serial}, seed=ISO, nic={}",
+        network.is_some()
+    );
     let op = api.operation()?;
     let mut system = Guard {
         handle: ptr::null_mut(),
@@ -361,16 +420,53 @@ pub fn start_persistent(
     })();
     if let Err(e) = result {
         if !system.handle.is_null() {
-            if let Err(clean) = api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)
-            {
-                eprintln!("Failed VM cleanup: {clean}; use stop --force");
+            if let Err(clean) = api.terminate_if_present(&system) {
+                eprintln!("VM cleanup error: {clean}; use stats to inspect");
             }
+        }
+        if code(&e) == Some(NOT_CAPABLE) {
+            eprintln!("Run hcs-diagnose to isolate unsupported HCS configuration. If persistent_handle fails but combined_foreground passes, try start --foreground.");
         }
         return Err(e);
     }
-    drop(system); // ShouldTerminateOnLastHandleClosed=false, no user-space keeper.
-    if boot_timeout > 0 {
-        console_persistent(id, boot_timeout)?;
+    if foreground {
+        eprintln!("VM started in foreground. Keep this terminal open; run shell or stop in a second Administrator terminal. Closing this process forcibly stops the VM.");
+        if boot_timeout > 0 && serial {
+            let log = super::serial::capture_live(&format!(r"\\.\pipe\{id}-COM1"), boot_timeout);
+            if log["connected"] != true {
+                eprintln!("Serial connection unavailable: {}", log["error"]);
+            }
+        }
+        loop {
+            match api.call(
+                &system,
+                "HcsGetComputeSystemProperties",
+                api.properties,
+                Some(r#"{"PropertyTypes":[]}"#),
+            ) {
+                Ok(p)
+                    if p["State"] == "Running"
+                        || p["State"] == "Stopping"
+                        || p["State"] == "Paused" => {}
+                Ok(p) => {
+                    eprintln!("VM exited: {}", p["State"]);
+                    break;
+                }
+                Err(e) if stopped(&e) => break,
+                Err(e) => return Err(e.context(
+                    "Foreground VM monitoring failed; closing the last handle may terminate the VM",
+                )),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    } else {
+        drop(system);
+        if boot_timeout > 0 && serial {
+            // A missing diagnostic console must not turn a successful start into a failure.
+            if let Err(e) = console_persistent(id, boot_timeout) {
+                eprintln!("VM started; serial log unavailable: {e}");
+            }
+        }
     }
     Ok(())
 }
@@ -383,10 +479,14 @@ pub fn stop_persistent(id: &str, force: bool) -> Result<()> {
         return Ok(());
     }
     if force {
-        api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)?;
+        api.terminate_if_present(&system)?;
     } else {
-        api.call(&system,"HcsShutDownComputeSystem",api.shutdown,None)
-            .context("Graceful shutdown failed; try Linux sudo poweroff, or stop --force (risk of data loss)")?;
+        match api.call(&system, "HcsShutDownComputeSystem", api.shutdown, None) {
+            Err(e) if stopped(&e) => (),
+            result => {
+                result.context("Graceful shutdown failed; try Linux sudo poweroff, or stop --force (risk of data loss)")?;
+            }
+        }
     }
     Ok(())
 }
@@ -427,4 +527,93 @@ pub fn interactive_persistent(id: &str) -> Result<()> {
         bail!("VM not running")
     }
     super::serial::interactive(&format!(r"\\.\pipe\{id}-COM1"))
+}
+
+pub fn diagnose_create(
+    memory: u32,
+    source: &Path,
+    network: Option<&super::network::Network>,
+) -> Result<Value> {
+    let api = Api::load()?;
+    // Keep a temporary copy under the original ACL-restricted state directory.
+    let temp = source
+        .parent()
+        .context("Missing sandbox directory")?
+        .join(super::network::new_id()?);
+    fs::create_dir(&temp)?;
+    let result = (|| -> Result<Value> {
+        let disk = temp.join("diagnose.vhdx");
+        let seed = temp.join("diagnose.iso");
+        fs::copy(source, &disk).context("Copy sandbox disk for create-only diagnostics")?;
+        fs::write(
+            &seed,
+            crate::seed::build(
+                "#cloud-config\n",
+                "instance-id: diagnostic\n",
+                "version: 2\nethernets: {}\n",
+            )?,
+        )?;
+        let profiles =
+            super::diagnostic_profiles(memory, &disk, &seed, "OpenVMLite-Diagnostic", network)?;
+        let mut reports = Vec::new();
+        for (name, mut doc) in profiles {
+            let id = super::network::new_id()?;
+            doc["Owner"] = format!("OpenVMLite:{id}").into();
+            if doc["VirtualMachine"]["Devices"].get("ComPorts").is_some() {
+                super::console::configure(&mut doc, &format!(r"\\.\pipe\{id}-COM1"));
+            }
+            eprintln!("Testing HCS create-only profile: {name}");
+            let op = api.operation()?;
+            let mut system = Guard {
+                handle: ptr::null_mut(),
+                close: &api.close_system,
+            };
+            let hr = unsafe {
+                (api.create)(
+                    wide(&id).as_ptr(),
+                    wide(&doc.to_string()).as_ptr(),
+                    op.handle,
+                    ptr::null(),
+                    &mut system.handle,
+                )
+            };
+            let created = api.complete(&op, "HcsCreateComputeSystem", hr);
+            let cleanup = if system.handle.is_null() {
+                Ok(())
+            } else {
+                api.terminate_if_present(&system)
+            };
+            drop(system);
+            drop(op);
+            let error = created.as_ref().err();
+            reports.push(json!({"profile":name,"id":id,"created":created.is_ok(),
+                "hresult":error.and_then(code).map(|x|format!("0x{x:08X}")),
+                "error":error.map(|e|e.to_string()),
+                "cleanup_error":cleanup.as_ref().err().map(|e|e.to_string())}));
+            if cleanup.is_err() {
+                bail!(
+                    "Diagnostic VM cleanup failed for {id}; stop testing. Partial results: {}",
+                    json!(reports)
+                );
+            }
+            // No guest is started; verify that no compute system survived the closed handles.
+            if api.open_owned(&id)?.is_some() {
+                bail!("Diagnostic compute system {id} still exists; stop testing. Partial results: {}",json!(reports));
+            }
+        }
+        Ok(
+            json!({"create_only":true,"guest_started":false,"network_profile_included":network.is_some(),"profiles":reports}),
+        )
+    })();
+    if result.is_ok() {
+        if let Err(e) = fs::remove_dir_all(&temp) {
+            eprintln!("Diagnostic files retained at {}: {e}", temp.display());
+        }
+    } else {
+        eprintln!(
+            "Diagnostic files retained for safe inspection at {}",
+            temp.display()
+        );
+    }
+    result
 }

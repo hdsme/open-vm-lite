@@ -29,6 +29,8 @@ enum Action {
     Doctor,
     /// Check native ComputeCore.dll exports without creating a VM.
     HcsCheck,
+    /// Create-only compatibility tests using a disposable disk copy and a dummy seed.
+    HcsDiagnose,
     /// Inspect only the HCN network and endpoint recorded in this sandbox.
     NetworkInfo,
     /// Experimental ephemeral HCS VM; does not require the Hyper-V module.
@@ -70,6 +72,12 @@ enum Action {
     Start {
         #[arg(long)]
         no_wait: bool,
+        /// Keep the HCS handle alive in this terminal (VM stops if last handle closes).
+        #[arg(long)]
+        foreground: bool,
+        /// Omit COM1 if the host cannot create serial devices; use SSH.
+        #[arg(long, conflicts_with = "boot_timeout")]
+        no_serial: bool,
         /// Show live COM1 boot logs for this many seconds (0 disables).
         #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u32).range(0..=300))]
         boot_timeout: u32,
@@ -242,7 +250,7 @@ fn ready(home: &Path) -> Result<()> {
     if s.console_only {
         bail!("This operation needs networking; use shell or console --interactive for console-only VM")
     }
-    runtime::start(home, &s, 0)?;
+    runtime::start(home, &s, 0, false, true)?;
     wait_ready(home)
 }
 fn wait_ready(home: &Path) -> Result<()> {
@@ -514,6 +522,10 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&runtime::network_info(&state(&home)?)?)?
         ),
+        Action::HcsDiagnose => println!(
+            "{}",
+            serde_json::to_string_pretty(&runtime::diagnose(&home, &state(&home)?)?)?
+        ),
         Action::HcsCheck => println!("{}", serde_json::to_string_pretty(&hcs::check()?)?),
         Action::HcsProbe {
             memory,
@@ -540,10 +552,18 @@ fn main() -> Result<()> {
         }
         Action::Start {
             no_wait,
+            foreground,
+            no_serial,
             boot_timeout,
         } => {
             let s = state(&home)?;
-            runtime::start(&home, &s, boot_timeout)?;
+            if s.console_only && no_serial {
+                bail!("Console-only sandbox requires COM1")
+            }
+            runtime::start(&home, &s, boot_timeout, foreground, !no_serial)?;
+            if foreground {
+                return Ok(());
+            }
             if !no_wait && !s.console_only {
                 wait_ready(&home)?;
             }
@@ -585,7 +605,7 @@ fn main() -> Result<()> {
         Action::Shell => {
             let s = state(&home)?;
             if s.console_only {
-                runtime::start(&home, &s, 0)?;
+                runtime::start(&home, &s, 0, false, true)?;
                 runtime::interactive(&s)?;
                 return Ok(());
             }

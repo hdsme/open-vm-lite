@@ -34,3 +34,8 @@ Request HCN property schema 2.0 explicitly, recognize legacy VirtualNetwork netw
 ### HCN host adapter compatibility fix
 
 Resolve the owned HCN management NIC by InterfaceGuid instead of its potentially truncated friendly name. Permit the sandbox's own routes during repeated start, reject foreign overlaps with specific diagnostics, and use the same resolved NIC for host IP setup and CIFS firewall rules. Retains existing sandbox state. Adds mocked route regression tests to Windows CI.
+
+
+### HCS create compatibility diagnostics
+
+Remove optional CPU scheduling fields from the default one-vCPU VM configuration. Handle HCS_E_SYSTEM_ALREADY_STOPPED during cleanup without hiding the original error. Add hcs-diagnose create-only profiles and explicit start --foreground / --no-serial compatibility switches. Existing initialized state and VHDX are preserved. Runtime cause of ERROR_NOT_CAPABLE is not yet confirmed.

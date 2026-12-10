@@ -47,7 +47,13 @@ pub fn net_host(action: &str, s: &State) -> Result<String> {
         ],
     )
 }
-pub fn start(home: &Path, s: &State, boot_timeout: u32) -> Result<()> {
+pub fn start(
+    home: &Path,
+    s: &State,
+    boot_timeout: u32,
+    foreground: bool,
+    serial: bool,
+) -> Result<()> {
     #[cfg(windows)]
     {
         let p = hcs::status_persistent(&s.name)?;
@@ -73,7 +79,11 @@ pub fn start(home: &Path, s: &State, boot_timeout: u32) -> Result<()> {
                 &root.join("linux.vhdx"),
                 &root.join("seed.iso"),
                 (!s.console_only).then_some(&s.network),
-                boot_timeout,
+                hcs::StartOptions {
+                    boot_timeout,
+                    foreground,
+                    serial,
+                },
             )
         })();
         if result.is_err() && !existed && !s.console_only {
@@ -93,7 +103,7 @@ pub fn start(home: &Path, s: &State, boot_timeout: u32) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = (home, s, boot_timeout);
+        let _ = (home, s, boot_timeout, foreground, serial);
         bail!("HCS runtime requires Windows")
     }
 }
@@ -182,5 +192,47 @@ pub fn network_info(s: &State) -> Result<Value> {
     {
         let _ = s;
         bail!("HCN runtime requires Windows")
+    }
+}
+
+pub fn diagnose(home: &Path, s: &State) -> Result<Value> {
+    #[cfg(windows)]
+    {
+        if status(s)?["State"] != "Stopped" {
+            bail!("Stop sandbox before diagnosing HCS create")
+        }
+        host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
+        let network = if s.console_only {
+            None
+        } else {
+            let info = hcs::network::inspect(&s.network)?;
+            if info["network"]["ID"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.network_id))
+                && info["network"]["Owner"] == s.network.name
+                && info["endpoint"]["ID"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.endpoint_id))
+                && info["endpoint"]["HostComputeNetwork"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.network_id))
+                && info["endpoint"]["Owner"] == s.network.name
+            {
+                Some(&s.network)
+            } else {
+                eprintln!("No verified existing HCN endpoint; skipping NIC profile");
+                None
+            }
+        };
+        hcs::diagnose_create(
+            s.memory,
+            &crate::normal_path(home)?.join("linux.vhdx"),
+            network,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (home, s);
+        bail!("HCS runtime requires Windows")
     }
 }

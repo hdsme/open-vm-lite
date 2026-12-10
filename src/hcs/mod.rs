@@ -64,17 +64,75 @@ pub fn persistent_schema(
         v["VirtualMachine"]["Devices"]["NetworkAdapters"][&network.endpoint_id] =
             json!({"EndpointId":network.endpoint_id,"MacAddress":network::MAC});
     }
-    v["VirtualMachine"]["ComputeTopology"]["Processor"]["Limit"] = 70000.into();
-    v["VirtualMachine"]["ComputeTopology"]["Processor"]["Weight"] = 50.into();
-    v["VirtualMachine"]["ComputeTopology"]["Processor"]["ExposeVirtualizationExtensions"] =
-        false.into();
+    // Use the processor configuration already proven on this VMP host.
+    // Optional CPU scheduling controls are not required to boot a one-vCPU VM.
     console::configure(&mut v, &format!(r"\\.\pipe\{id}-COM1"));
     Ok(v)
 }
 
 #[cfg(windows)]
+pub(crate) struct StartOptions {
+    pub boot_timeout: u32,
+    pub foreground: bool,
+    pub serial: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn configure_lifetime(v: &mut Value, foreground: bool, serial: bool) {
+    v["ShouldTerminateOnLastHandleClosed"] = foreground.into();
+    if !serial {
+        v["VirtualMachine"]["Chipset"]["Uefi"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Console");
+        v["VirtualMachine"]["Devices"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ComPorts");
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn diagnostic_profiles(
+    memory: u32,
+    disk: &Path,
+    seed: &Path,
+    id: &str,
+    net: Option<&network::Network>,
+) -> Result<Vec<(&'static str, Value)>> {
+    let base = schema(memory, Some(disk))?;
+    let mut profiles = vec![("baseline", base.clone())];
+    let mut serial = base.clone();
+    console::configure(&mut serial, &format!(r"\\.\pipe\{id}-COM1"));
+    profiles.push(("serial", serial));
+    let mut iso = base.clone();
+    iso["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["1"] = json!({"Type":"Iso","Path":seed.to_str().ok_or_else(||anyhow::anyhow!("seed path is not Unicode"))?,"ReadOnly":true});
+    profiles.push(("seed_iso", iso));
+    if let Some(n) = net {
+        let mut nic = base.clone();
+        nic["VirtualMachine"]["Devices"]["NetworkAdapters"][&n.endpoint_id] =
+            json!({"EndpointId":n.endpoint_id,"MacAddress":network::MAC});
+        profiles.push(("network_adapter", nic));
+    }
+    let mut cpu = base.clone();
+    cpu["VirtualMachine"]["ComputeTopology"]["Processor"] =
+        json!({"Count":1,"Limit":70000,"Weight":50,"ExposeVirtualizationExtensions":false});
+    profiles.push(("legacy_cpu_scheduling", cpu));
+    let mut combined = persistent_schema(memory, disk, seed, id, net)?;
+    configure_lifetime(&mut combined, true, true);
+    profiles.push(("combined_foreground", combined.clone()));
+    configure_lifetime(&mut combined, true, false);
+    profiles.push(("combined_foreground_no_serial", combined));
+    // Test persistence last: a host that supports it may retain a Created system.
+    let mut persistent = base;
+    persistent["ShouldTerminateOnLastHandleClosed"] = false.into();
+    profiles.push(("persistent_handle", persistent));
+    Ok(profiles)
+}
+
+#[cfg(windows)]
 pub use native::{
-    console_persistent, interactive_persistent, rescue_password, start_persistent,
+    console_persistent, diagnose_create, interactive_persistent, rescue_password, start_persistent,
     status_persistent, stop_persistent,
 };
 
@@ -196,6 +254,39 @@ mod tests {
                 ["Type"],
             "Iso"
         );
+    }
+    #[test]
+    fn compatibility_defaults_and_diagnostics() {
+        let v = schema_example(false).unwrap();
+        assert_eq!(
+            v["vm"]["VirtualMachine"]["ComputeTopology"]["Processor"],
+            json!({"Count":1})
+        );
+        let profiles = diagnostic_profiles(
+            512,
+            Path::new("test.vhdx"),
+            Path::new("seed.iso"),
+            "test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(profiles[0].0, "baseline");
+        assert_eq!(profiles.last().unwrap().0, "persistent_handle");
+        assert_eq!(
+            profiles.last().unwrap().1["ShouldTerminateOnLastHandleClosed"],
+            false
+        );
+        assert!(profiles
+            .iter()
+            .filter(|(name, _)| *name != "persistent_handle")
+            .all(|(_, v)| v["ShouldTerminateOnLastHandleClosed"] == true));
+        let mut vm = v["vm"].clone();
+        configure_lifetime(&mut vm, true, false);
+        assert_eq!(vm["ShouldTerminateOnLastHandleClosed"], true);
+        assert!(vm["VirtualMachine"]["Devices"].get("ComPorts").is_none());
+        assert!(vm["VirtualMachine"]["Devices"]
+            .get("NetworkAdapters")
+            .is_some());
     }
     #[test]
     fn invalid_probe_inputs() {
