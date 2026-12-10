@@ -6,10 +6,13 @@ param(
     [Parameter(Mandatory=$true)][string]$Image,
     [ValidateRange(256,2048)][int]$Memory=512,
     [string]$HomePath = (Join-Path $env:LOCALAPPDATA ("OpenVMLite-Smoke-" + [guid]::NewGuid().ToString("N"))),
-    [switch]$Internet,
+    [switch]$Internet, # legacy explicit enable
+    [switch]$Offline,
+    [switch]$InternetMigration,
     [switch]$SerialLogin
 )
 $ErrorActionPreference='Stop'
+if ($Offline -and ($Internet -or $InternetMigration)) { throw 'Offline conflicts with Internet/InternetMigration' }
 $exePath=(Resolve-Path -LiteralPath $Exe).Path
 $imagePath=(Resolve-Path -LiteralPath $Image).Path
 if (Test-Path -LiteralPath $HomePath) { throw 'Smoke test needs an unused HomePath' }
@@ -22,7 +25,7 @@ try {
     Invoke-VM doctor
     Invoke-VM hcs-check
     $initArgs=@('init','--image',$imagePath,'--memory',"$Memory")
-    if ($Internet) { $initArgs += '--internet' }
+    if ($Offline -or $InternetMigration) { $initArgs += '--offline' } elseif ($Internet) { $initArgs += '--internet' }
     if ($SerialLogin) { $initArgs += '--serial-login' }
     Invoke-VM @initArgs
     $initialized=$true
@@ -35,10 +38,20 @@ try {
     Invoke-VM exec sh -c 'sudo dpkg --audit >/tmp/ovml-dpkg-audit && test ! -s /tmp/ovml-dpkg-audit'
     Invoke-VM exec git --version
     Invoke-VM exec /sbin/mount.cifs -V
+    if ($InternetMigration) { Invoke-VM internet; Invoke-VM internet }
+    if (-not $Offline) {
+        Invoke-VM exec ip -4 route show default
+        Invoke-VM exec getent ahostsv4 update.code.visualstudio.com
+        Invoke-VM exec curl -I --connect-timeout 10 --max-time 30 https://update.code.visualstudio.com/
+    }
     Invoke-VM exec sh -c 'printf persistent > /workspace/.ovml-smoke'
     Invoke-VM stop
     Invoke-VM start
     Invoke-VM exec grep -Fxq persistent /workspace/.ovml-smoke
+    if (-not $Offline) {
+        Invoke-VM exec getent ahostsv4 update.code.visualstudio.com
+        Invoke-VM exec curl -I --connect-timeout 10 --max-time 30 https://update.code.visualstudio.com/
+    }
     Invoke-VM exec rm -f /workspace/.ovml-smoke
     # Test registration against a disposable config, never change the user's SSH config.
     $testConfig = Join-Path $HomePath 'smoke-ssh-config'

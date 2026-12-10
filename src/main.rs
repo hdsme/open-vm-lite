@@ -34,6 +34,8 @@ enum Action {
     HcsDiagnose,
     /// Inspect only the HCN network and endpoint recorded in this sandbox.
     NetworkInfo,
+    /// Enable persistent outbound Internet for an existing networked sandbox.
+    Internet,
     /// Experimental ephemeral HCS VM; does not require the Hyper-V module.
     HcsProbe {
         #[arg(long, default_value_t = 256)]
@@ -55,8 +57,12 @@ enum Action {
         image: Option<PathBuf>,
         #[arg(long, default_value_t = 512)]
         memory: u32,
-        #[arg(long)]
+        /// Enable Internet NAT (default; retained for backward compatibility).
+        #[arg(long, conflicts_with = "offline")]
         internet: bool,
+        /// Disable Internet NAT; keep the private SSH network.
+        #[arg(long)]
+        offline: bool,
         /// Enable a random local serial login password (SSH password auth remains disabled).
         #[arg(long)]
         serial_login: bool,
@@ -388,7 +394,7 @@ fn init(
     fs::write(home.join("known_hosts"), format!("{GUEST} {server}\n"))?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
     let user_data = guest_user_data(&client, &server, &private, password.as_deref())?;
-    let net = format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{GUEST}/24']\n{}", if internet { "    routes:\n      - to: default\n        via: 192.168.230.1\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n" } else { "" });
+    let net = guest_network_config(internet, console_only);
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
     fs::copy(image, &disk)?;
@@ -397,22 +403,54 @@ fn init(
         seed::build(
             &user_data,
             &format!("instance-id: {}\nlocal-hostname: open-vm-lite\n", s.name),
-            if console_only {
-                "version: 2\nethernets: {}\n"
-            } else {
-                &net
-            },
+            &net,
         )?,
     )?;
     fs::remove_file(home.join("host_ed25519"))?;
     save(&home, &s)?;
-    println!("Initialized HCS sandbox. Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.");
+    println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if internet {"Internet NAT enabled"} else {"private network only"});
     if let Some(password) = password {
         println!("Local serial login: developer / {password}");
         eprintln!("Save this credential securely. It is present in the ACL-restricted seed ISO and guest cloud-init data; SSH password auth stays disabled.");
     }
     Ok(())
 }
+fn internet_default(offline: bool, console_only: bool) -> bool {
+    !offline && !console_only
+}
+
+fn guest_network_config(internet: bool, console_only: bool) -> String {
+    if console_only {
+        return "version: 2\nethernets: {}\n".into();
+    }
+    format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{GUEST}/24']\n{}", if internet { "    routes:\n      - to: default\n        via: 192.168.230.1\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n" } else { "" })
+}
+
+// Existing initialized disks keep their original seed and instance identity.
+// Enable host NAT in-place, then configure persistent guest routing via pinned SSH.
+fn enable_internet(home: &Path) -> Result<()> {
+    let mut s = state(home)?;
+    if s.console_only {
+        bail!("Console-only VM has no NIC; use a network-enabled sandbox");
+    }
+    // Starting an old offline sandbox first allows the migration to work even
+    // when its cloud-init seed lacks a default route. No new keys are generated.
+    ready(home)?;
+    s = state(home)?;
+    s.network.internet = true;
+    runtime::net_host("network_preflight", &s)?;
+    // Record desired NAT ownership before creating any host resources so down
+    // can always clean up an owned NAT, even if migration is interrupted.
+    save(home, &s)?;
+    runtime::net_host("network_host", &s)
+        .context("Host NAT setup failed; retry internet after resolving the host error")?;
+    let script = include_str!("../guest/enable-internet.sh");
+    remote(home,&format!("sudo -n /bin/sh -c {}",quote(script)))
+        .context("Host NAT enabled; guest network migration failed. Retry internet; VHDX and SSH keys are preserved")?;
+    println!("Internet enabled. Test with: open-vm-lite exec curl -I --max-time 20 https://update.code.visualstudio.com/");
+    Ok(())
+}
+
 // Render the exact same seed configuration in init and offline tests.
 fn guest_user_data(
     client: &str,
@@ -623,6 +661,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&runtime::network_info(&state(&home)?)?)?
         ),
+        Action::Internet => enable_internet(&home)?,
         Action::HcsDiagnose => println!(
             "{}",
             serde_json::to_string_pretty(&runtime::diagnose(&home, &state(&home)?)?)?
@@ -638,10 +677,12 @@ fn main() -> Result<()> {
         Action::Init {
             image,
             memory,
-            internet,
+            internet: _,
+            offline,
             serial_login,
             console_only,
         } => {
+            let internet = internet_default(offline, console_only);
             let image = match image {
                 Some(path) => path,
                 None => std::env::current_exe()?
@@ -883,6 +924,35 @@ mod tests {
                 fs::write(path.join(format!("{name}.iso")), iso).unwrap();
             }
         }
+    }
+    #[test]
+    fn internet_defaults_and_seed_network() {
+        for (args, expected) in [
+            (vec!["open-vm-lite", "init"], true),
+            (vec!["open-vm-lite", "init", "--internet"], true),
+            (vec!["open-vm-lite", "init", "--offline"], false),
+            (vec!["open-vm-lite", "init", "--console-only"], false),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Action::Init {
+                offline,
+                console_only,
+                ..
+            } = cli.command
+            else {
+                panic!("init expected")
+            };
+            assert_eq!(internet_default(offline, console_only), expected);
+            let net = guest_network_config(expected, console_only);
+            assert_eq!(net.contains("via: 192.168.230.1"), expected);
+            assert_eq!(net.contains("nameservers:"), expected);
+            assert_eq!(net.contains(GUEST), !console_only);
+        }
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--internet", "--offline"]).is_err());
+        assert!(
+            Cli::try_parse_from(["open-vm-lite", "init", "--internet", "--console-only"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["open-vm-lite", "internet"]).is_ok());
     }
     #[test]
     fn cli_parse() {

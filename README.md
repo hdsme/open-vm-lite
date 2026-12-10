@@ -26,7 +26,20 @@ In elevated PowerShell, alongside open-vm-lite.exe and debian12.vhdx:
 
 The shell opens a full SSH PTY in /workspace. Exit the shell with exit; the VM remains running. Without --serial-login, only SSH key login is provisioned. --serial-login additionally generates a random local serial login credential; save the password shown at init. SSH password authentication remains disabled. The password is present in the ACL-restricted seed ISO and guest cloud-init data; treat those files as secrets. Use only if local console access is wanted.
 
-For network-enabled VMs, init --internet opts into WinNAT and a guest default route. By default no guest internet route is configured. Existing overlapping IPv4 routes or WinNAT configurations are rejected rather than modified. The sandbox uses a dedicated HCN Internal network with 192.168.230.0/24, host .1, guest .2, and a named HCN endpoint; it does not reuse WSL/Docker adapters. HCN adapter naming and behavior need verification on actual Windows. One networked sandbox at a time on this subnet.
+Network-enabled VMs use Windows WinNAT and a guest default route by default. No application-level outbound allowlist or proxy is required. Use init --offline for private SSH-only networking; --internet remains a backward-compatible explicit option. Console-only mode has no NIC. Existing overlapping IPv4 routes or foreign WinNAT configurations are rejected rather than modified. The sandbox uses a dedicated HCN Internal network with 192.168.230.0/24, host .1, guest .2, and a named HCN endpoint; it does not reuse WSL/Docker adapters. HCN adapter naming and behavior need verification on actual Windows. One networked sandbox at a time on this subnet.
+
+## Internet access (including existing sandboxes)
+
+New init defaults to Internet. An existing offline sandbox can be migrated without reinitializing, replacing its VHDX, or changing SSH keys:
+
+    .\open-vm-lite.exe --home $vmHome internet
+    .\open-vm-lite.exe --home $vmHome exec ip -4 route
+    .\open-vm-lite.exe --home $vmHome exec getent ahostsv4 update.code.visualstudio.com
+    .\open-vm-lite.exe --home $vmHome exec curl -I --max-time 20 https://update.code.visualstudio.com/
+
+Run internet in Administrator PowerShell with the same --home used at init. It starts the VM if stopped, verifies existing network ownership, creates/reuses its named WinNAT, records the Internet setting, and installs persistent exact-MAC systemd-networkd configuration inside the guest using pinned SSH and sudo. It applies the route and DNS live without restarting the NIC. The guest uses public IPv4 DNS (1.1.1.1, 9.9.9.9); VPN, host proxy, private DNS and firewall restrictions are not bypassed or automatically inherited. No inbound Internet ports are opened. If migration fails, retry internet after resolving the reported problem; down removes only the owned NAT. Do not run lifecycle commands concurrently.
+
+The smoke test defaults to Internet and checks DNS and HTTPS before/after restart. Use -Offline to test isolated SSH, or -InternetMigration to test the upgrade of an offline guest including repeated enable. These Windows tests must be run on a host that supports WinNAT and has Internet access.
 
 ## Serial console / network-free Linux shell
 

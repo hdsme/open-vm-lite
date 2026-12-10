@@ -109,6 +109,20 @@ function AssertNoRouteConflict($adapter) {
         throw "Sandbox subnet $prefix overlaps an existing Windows route: $detail. Refusing to change it."
     }
 }
+function AssertSandboxNat {
+    AssertManagedNetwork
+    $nats = @(Get-NetNat -ErrorAction Stop)
+    $foreign = @($nats | Where-Object Name -ne $env:CS_NETWORK)
+    if ($foreign.Count -gt 0) {
+        $detail = ($foreign | ForEach-Object { "$($_.Name) [$($_.InternalIPInterfaceAddressPrefix)]" }) -join '; '
+        throw "Existing WinNAT configuration: $detail. Refusing to alter or share another application's NAT. Use init --offline if only SSH is needed."
+    }
+    $owned = @($nats | Where-Object Name -eq $env:CS_NETWORK)
+    if ($owned.Count -gt 1 -or ($owned.Count -eq 1 -and $owned[0].InternalIPInterfaceAddressPrefix -ne $prefix)) {
+        throw 'Managed NAT prefix or identity mismatch'
+    }
+    if ($owned.Count -eq 1) { return $owned[0] }
+}
 try {
     AssertAdmin
     switch ($action) {
@@ -127,8 +141,7 @@ try {
             if ($env:CS_INTERFACE_GUID) { $adapter = GetSandboxAdapterReady }
             AssertNoRouteConflict $adapter
             if ($env:CS_INTERNET -eq '1') {
-                $other = Get-NetNat -ErrorAction Stop | Where-Object Name -ne $env:CS_NETWORK
-                if ($other) { throw 'Existing WinNAT found; refusing to modify shared NAT configuration.' }
+                $null = AssertSandboxNat
             }
         }
         'network_host' {
@@ -141,10 +154,8 @@ try {
             if ($ip -and $ip.PrefixLength -ne 24) { throw 'Managed adapter IP prefix mismatch' }
             if (-not $ip) { New-NetIPAddress -InterfaceIndex $adapter.ifIndex -IPAddress $hostIp -PrefixLength 24 | Out-Null }
             if ($env:CS_INTERNET -eq '1') {
-                $owned = Get-NetNat -Name $env:CS_NETWORK -ErrorAction SilentlyContinue
-                if ($owned -and $owned.InternalIPInterfaceAddressPrefix -ne $prefix) { throw 'Managed NAT prefix mismatch' }
+                $owned = AssertSandboxNat
                 if (-not $owned) {
-                    if (Get-NetNat -ErrorAction Stop) { throw 'Existing WinNAT found; refusing to modify shared NAT configuration.' }
                     New-NetNat -Name $env:CS_NETWORK -InternalIPInterfaceAddressPrefix $prefix | Out-Null
                 }
             }

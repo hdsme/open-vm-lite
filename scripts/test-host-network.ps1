@@ -5,7 +5,7 @@ $errors = $null
 $source = Join-Path $PSScriptRoot '../src/host.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw "Host script parse failed: $errors" }
-$helpers = @('AssertManagedNetwork','GetSandboxAdapter','PrefixOverlap','AssertNoRouteConflict')
+$helpers = @('AssertManagedNetwork','GetSandboxAdapter','PrefixOverlap','AssertNoRouteConflict','AssertSandboxNat')
 foreach ($name in $helpers) {
     $definition = $ast.Find({
         param($node)
@@ -51,3 +51,24 @@ $blocked = $false
 try { AssertNoRouteConflict $null } catch { $blocked = $true }
 if (-not $blocked) { throw 'Initial creation must not ignore existing routes' }
 Write-Host 'PASS: initial creation rejects existing routes'
+
+# NAT checks must not modify existing Windows NAT configurations.
+function Get-NetNat {
+    param($ErrorAction)
+    $script:nats
+}
+$script:nats = @()
+if (AssertSandboxNat) { throw 'Unexpected NAT on empty host' }
+$script:nats = @([pscustomobject]@{Name=$env:CS_NETWORK; InternalIPInterfaceAddressPrefix=$prefix})
+if ((AssertSandboxNat).Name -ne $env:CS_NETWORK) { throw 'Owned NAT must be reusable' }
+Write-Host 'PASS: empty NAT and owned NAT accepted'
+foreach ($nats in @(
+    @{Items=@([pscustomobject]@{Name='OtherApp'; InternalIPInterfaceAddressPrefix='172.20.0.0/16'})},
+    @{Items=@([pscustomobject]@{Name=$env:CS_NETWORK; InternalIPInterfaceAddressPrefix='192.168.1.0/24'})}
+)) {
+    $script:nats = $nats.Items
+    $blocked=$false
+    try { $null=AssertSandboxNat } catch { $blocked=$true }
+    if (-not $blocked) { throw 'Foreign or mismatched NAT accepted' }
+}
+Write-Host 'PASS: foreign NAT and wrong prefix rejected'

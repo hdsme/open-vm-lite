@@ -3,7 +3,7 @@
 **Experimental pre-release.** Replaces the previous Hyper-V management backend with native HCS/HCN. Windows 10 Pro build 19045 successfully created and started a 512 MiB VHDX-backed VM without Hyper-V management. Full guest boot, serial login, HCN networking, persistent lifecycle, SSH, mounts and Windows LTSC 1809 compatibility still require Windows end-to-end verification.
 
 - Native HCS persistent lifecycle, no application daemon.
-- Dedicated HCN internal network, optional internet NAT, no WSL/Docker network reuse.
+- Dedicated HCN internal network, default internet NAT, no WSL/Docker network reuse.
 - SSH coding shell, exec, port forwarding, CIFS mounts and VS Code SSH config.
 - COM1 live logs and interactive serial terminal; optional network-free console-only VM.
 - Fixed 256–2048 MiB memory (512 MiB default), 1 vCPU.
@@ -64,3 +64,8 @@ Direct dpkg installation of all 11 packages succeeded on the running Debian gues
 ### Standard VS Code Remote Explorer integration
 
 Clean Windows 19045 init, Debian boot, valid cloud-config, automatic offline dpkg, interactive SSH and remote exec verified from runtime logs. code now registers a managed SSH alias in the user's normal OpenSSH config rather than requiring a separate VS Code config file. Supports --alias, --config, --open, --status and --unregister; refuses exact existing aliases and foreign managed owners, preserves unrelated config and existing ACLs, and does not modify VS Code settings or start the VM. Uses Microsoft's existing Remote - SSH extension; no new extension/daemon. An interactive shell exit status 130 is treated as a normal Ctrl+C-related disconnect, not a VM failure; exec failure handling remains unchanged. The standard SSH alias and VS Code UI still require real Windows runtime testing.
+
+
+### Internet by default and existing guest migration
+
+Network-enabled init now enables outbound WinNAT and IPv4 DNS by default, with --offline as an explicit opt-out. The internet command upgrades an existing network-enabled sandbox without replacing its original disk, seed or keys. It configures the guest through pinned SSH and persistent systemd-networkd settings, and applies the route and DNS live. Foreign NAT configurations and overlapping host routes remain protected. Added NAT ownership mock tests, init mode tests and DNS/HTTPS restart checks in the Windows smoke script. Real WinNAT and in-place guest migration still require Windows runtime verification.
