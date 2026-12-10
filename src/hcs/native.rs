@@ -25,6 +25,7 @@ use super::disk_acl::{vm_access, VmAccess};
 const ALREADY_STOPPED: u32 = 0x80370110;
 const NOT_FOUND: u32 = 0x8037010E;
 const NOT_CAPABLE: u32 = 0x80070307;
+const ENDPOINT_ATTACHED: u32 = 0x803B0014;
 
 #[derive(Debug)]
 struct HcsError {
@@ -37,6 +38,7 @@ impl std::fmt::Display for HcsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let reason = match self.hr {
             NOT_CAPABLE => "ERROR_NOT_CAPABLE (requested capability unavailable)",
+            ENDPOINT_ATTACHED => "HCN_E_ENDPOINT_ALREADY_ATTACHED",
             ALREADY_STOPPED => "HCS_E_SYSTEM_ALREADY_STOPPED",
             NOT_FOUND => "HCS_E_SYSTEM_NOT_FOUND",
             _ => "HCS/Windows error",
@@ -562,8 +564,23 @@ pub fn diagnose_create(
             if doc["VirtualMachine"]["Devices"].get("ComPorts").is_some() {
                 super::console::configure(&mut doc, &format!(r"\\.\pipe\{id}-COM1"));
             }
-            eprintln!("Testing HCS create-only profile: {name}");
             let op = api.operation()?;
+            // Never attach the real sandbox endpoint to a diagnostic VM.
+            let diagnostic_endpoint = if doc["VirtualMachine"]["Devices"]
+                .get("NetworkAdapters")
+                .is_some()
+            {
+                let n = super::network::fresh_endpoint(
+                    network.context("NIC profile requires network")?,
+                )?;
+                eprintln!("Diagnostic endpoint: {}", n.endpoint_id);
+                super::network::ensure(&n)?;
+                doc["VirtualMachine"]["Devices"]["NetworkAdapters"] = json!({n.endpoint_id.clone():{"EndpointId":n.endpoint_id,"MacAddress":super::network::MAC}});
+                Some(n)
+            } else {
+                None
+            };
+            eprintln!("Testing HCS create-only profile: {name}");
             let mut system = Guard {
                 handle: ptr::null_mut(),
                 close: &api.close_system,
@@ -586,7 +603,7 @@ pub fn diagnose_create(
             drop(system);
             drop(op);
             let error = created.as_ref().err();
-            reports.push(json!({"profile":name,"id":id,"created":created.is_ok(),
+            reports.push(json!({"profile":name,"id":id,"endpoint_id":diagnostic_endpoint.as_ref().map(|n|&n.endpoint_id),"created":created.is_ok(),
                 "hresult":error.and_then(code).map(|x|format!("0x{x:08X}")),
                 "error":error.map(|e|e.to_string()),
                 "cleanup_error":cleanup.as_ref().err().map(|e|e.to_string())}));
@@ -599,6 +616,15 @@ pub fn diagnose_create(
             // No guest is started; verify that no compute system survived the closed handles.
             if api.open_owned(&id)?.is_some() {
                 bail!("Diagnostic compute system {id} still exists; stop testing. Partial results: {}",json!(reports));
+            }
+            if let Some(n) = diagnostic_endpoint {
+                super::network::remove_endpoint(&n).with_context(|| {
+                    format!(
+                        "Diagnostic endpoint {} cleanup failed; partial results: {}",
+                        n.endpoint_id,
+                        json!(reports)
+                    )
+                })?;
             }
         }
         Ok(

@@ -39,3 +39,8 @@ Resolve the owned HCN management NIC by InterfaceGuid instead of its potentially
 ### HCS create compatibility diagnostics
 
 Remove optional CPU scheduling fields from the default one-vCPU VM configuration. Handle HCS_E_SYSTEM_ALREADY_STOPPED during cleanup without hiding the original error. Add hcs-diagnose create-only profiles and explicit start --foreground / --no-serial compatibility switches. Existing initialized state and VHDX are preserved. Runtime cause of ERROR_NOT_CAPABLE is not yet confirmed.
+
+
+### HCN endpoint lifecycle fix
+
+Windows 19045 diagnostics isolated legacy CPU scheduling (ERROR_NOT_CAPABLE) and endpoint reuse (HCN_E_ENDPOINT_ALREADY_ATTACHED). Refresh the verified owned endpoint on stopped VM start; use unique endpoints and per-case deletion for NIC diagnostics; add a combined persistent create profile. Retain the existing network, state and VHDX. Windows runtime retest is required.

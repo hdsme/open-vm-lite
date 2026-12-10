@@ -122,7 +122,11 @@ pub(super) fn diagnostic_profiles(
     configure_lifetime(&mut combined, true, true);
     profiles.push(("combined_foreground", combined.clone()));
     configure_lifetime(&mut combined, true, false);
-    profiles.push(("combined_foreground_no_serial", combined));
+    profiles.push(("combined_foreground_no_serial", combined.clone()));
+    // Test the full persistent configuration, not only persistence on baseline.
+    let mut persistent_combined = persistent_schema(memory, disk, seed, id, net)?;
+    configure_lifetime(&mut persistent_combined, false, true);
+    profiles.push(("combined_persistent", persistent_combined));
     // Test persistence last: a host that supports it may retain a Created system.
     let mut persistent = base;
     persistent["ShouldTerminateOnLastHandleClosed"] = false.into();
@@ -278,7 +282,7 @@ mod tests {
         );
         assert!(profiles
             .iter()
-            .filter(|(name, _)| *name != "persistent_handle")
+            .filter(|(name, _)| *name != "persistent_handle" && *name != "combined_persistent")
             .all(|(_, v)| v["ShouldTerminateOnLastHandleClosed"] == true));
         let mut vm = v["vm"].clone();
         configure_lifetime(&mut vm, true, false);

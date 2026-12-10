@@ -49,6 +49,19 @@ fn verify_endpoint_network(v: &Value, expected: &str) -> anyhow::Result<()> {
     Ok(())
 }
 #[cfg(any(windows, test))]
+fn verify_owned_endpoint(v: &Value, n: &Network) -> anyhow::Result<()> {
+    use anyhow::bail;
+    let id = v["ID"].as_str().unwrap_or("").trim_matches(['{', '}']);
+    if !id.eq_ignore_ascii_case(&n.endpoint_id)
+        || v["Name"] != format!("{}-endpoint", n.name)
+        || v["Owner"] != n.name
+    {
+        bail!("Refusing to delete endpoint with mismatched ID, name or owner: {v}");
+    }
+    verify_endpoint_network(v, &n.network_id)
+}
+
+#[cfg(any(windows, test))]
 fn query_schema() -> &'static str {
     r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#
 }
@@ -417,15 +430,35 @@ mod windows {
             &n.network_id,
         )
     }
+    // Only remove the exact endpoint recorded for our verified network.
+    // Caller must first establish that its compute system is absent/stopped.
+    pub fn remove_endpoint(n: &Network) -> Result<()> {
+        let a = Api::load()?;
+        let eid = Guid::parse(&n.endpoint_id)?;
+        if let Some(h) = a.open(&eid, true)? {
+            let v = a.query(&h, true)?;
+            verify_owned_endpoint(&v, n)?;
+            drop(h);
+            a.delete(&eid, true).context("Delete owned HCN endpoint")?;
+            for _ in 0..40 {
+                if a.open(&eid, true)?.is_none() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            bail!("HCN endpoint {} still exists after deletion", n.endpoint_id);
+        }
+        Ok(())
+    }
+    pub fn fresh_endpoint(n: &Network) -> Result<Network> {
+        let mut copy = n.clone();
+        copy.endpoint_id = Guid::random()?.text();
+        Ok(copy)
+    }
     pub fn remove(n: &Network) -> Result<()> {
         let a = Api::load()?;
         let nid = Guid::parse(&n.network_id)?;
-        let eid = Guid::parse(&n.endpoint_id)?;
-        if let Some(h) = a.open(&eid, true)? {
-            a.verify(&h, &format!("{}-endpoint", n.name), true, &n.network_id)?;
-            drop(h);
-            a.delete(&eid, true)?;
-        }
+        remove_endpoint(n)?;
         if let Some(h) = a.open(&nid, false)? {
             a.verify(&h, &n.name, false, &n.network_id)?;
             drop(h);
@@ -469,7 +502,10 @@ mod windows {
     }
 }
 #[cfg(windows)]
-pub use windows::{check, ensure, exists, host_interface, inspect, new_id, new_network, remove};
+pub use windows::{
+    check, ensure, exists, fresh_endpoint, host_interface, inspect, new_id, new_network, remove,
+    remove_endpoint,
+};
 
 #[cfg(test)]
 mod tests {
@@ -517,6 +553,23 @@ mod tests {
         assert!(management_interface(&v, &n).is_err());
         v["Health"]["Extra"]["Resources"]["Allocators"] = json!([]);
         assert_eq!(management_interface(&v, &n).unwrap(), None);
+    }
+    #[test]
+    fn endpoint_deletion_requires_id_owner_name_and_network() {
+        let (n, _) = fixture();
+        let mut v = json!({"ID":n.endpoint_id,"Name":format!("{}-endpoint",n.name),"Owner":n.name,"HostComputeNetwork":n.network_id});
+        assert!(verify_owned_endpoint(&v, &n).is_ok());
+        for (key, bad) in [
+            ("ID", "other"),
+            ("Owner", "WSL"),
+            ("Name", "foreign"),
+            ("HostComputeNetwork", "foreign"),
+        ] {
+            let old = v[key].clone();
+            v[key] = bad.into();
+            assert!(verify_owned_endpoint(&v, &n).is_err());
+            v[key] = old;
+        }
     }
     #[test]
     fn query_uses_explicit_hcn_v2() {

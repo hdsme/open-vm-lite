@@ -60,6 +60,12 @@ pub fn start(
         if p["State"] == "Running" {
             return Ok(());
         }
+        if p["State"] != "Stopped" {
+            bail!(
+                "VM state {}; refusing to replace an endpoint while VM may still exist",
+                p["State"]
+            );
+        }
         host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
         let existed = if s.console_only {
             false
@@ -69,6 +75,9 @@ pub fn start(
         };
         let result = (|| {
             if !s.console_only {
+                // HCS may leave a switch attachment after a stopped/failed VM.
+                // Recreate only our recorded endpoint; retain the HCN network and host IP.
+                hcs::network::remove_endpoint(&s.network)?;
                 hcs::network::ensure(&s.network)?;
                 net_host("network_host", s)?;
             }
@@ -210,13 +219,14 @@ pub fn diagnose(home: &Path, s: &State) -> Result<Value> {
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.network_id))
                 && info["network"]["Owner"] == s.network.name
-                && info["endpoint"]["ID"]
-                    .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.endpoint_id))
-                && info["endpoint"]["HostComputeNetwork"]
-                    .as_str()
-                    .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.network_id))
-                && info["endpoint"]["Owner"] == s.network.name
+                && (info["endpoint"].is_null()
+                    || (info["endpoint"]["ID"]
+                        .as_str()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.endpoint_id))
+                        && info["endpoint"]["HostComputeNetwork"]
+                            .as_str()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(&s.network.network_id))
+                        && info["endpoint"]["Owner"] == s.network.name))
             {
                 Some(&s.network)
             } else {
@@ -224,6 +234,9 @@ pub fn diagnose(home: &Path, s: &State) -> Result<Value> {
                 None
             }
         };
+        if let Some(n) = network {
+            hcs::network::remove_endpoint(n)?;
+        }
         hcs::diagnose_create(
             s.memory,
             &crate::normal_path(home)?.join("linux.vhdx"),

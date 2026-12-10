@@ -138,3 +138,8 @@ If persistent_handle fails and combined_foreground succeeds:
     .\open-vm-lite.exe start --foreground --boot-timeout 90
 
 Keep that terminal open; use shell/exec/stop in another elevated terminal. Foreground uses ShouldTerminateOnLastHandleClosed=true, which matched the earlier successful probe. Closing the last HCS handle forcibly terminates the VM; prefer graceful stop. If only the no-serial profile succeeds, try start --foreground --no-serial (for a networked sandbox), and use SSH rather than COM1. These are compatibility modes, not confirmed Windows runtime fixes yet. If ISO or NIC creation fails, the diagnostic will identify the remaining blocker.
+
+
+### Endpoint already attached (0x803B0014)
+
+The Windows 19045 matrix confirmed baseline, ISO, COM1, NIC and baseline persistence create successfully. Legacy CPU scheduling failed with ERROR_NOT_CAPABLE; subsequent combined profiles failed with HCN_E_ENDPOINT_ALREADY_ATTACHED, consistent with reuse of an attached endpoint. This build recreates only the sandbox's recorded endpoint before starting a stopped VM; it validates endpoint ID, owner, name and network linkage before deletion, keeps the network and management interface, and waits for deletion. Do not run concurrent lifecycle commands. Diagnostic NIC cases now get separate temporary endpoint IDs, are cleaned up individually, and include a combined persistent case. The original endpoint is released before diagnostics and recreated on the next start. If cleanup fails the test stops and reports the affected IDs; never reset HNS or delete unrelated endpoints. The previous CPU scheduling cap remains disabled. Actual combined boot remains unverified.
