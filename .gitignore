@@ -1,0 +1,14 @@
+/target/
+/references/
+/artifacts/
+*.vhdx
+*.vhd
+*.iso
+*.qcow2
+*.raw
+*.img
+
+/dist/
+
+__pycache__/
+*.pyc

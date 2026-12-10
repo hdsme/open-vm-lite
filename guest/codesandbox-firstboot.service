@@ -1,0 +1,11 @@
+[Unit]
+Description=Install staged CodeSandbox development packages (offline)
+After=cloud-config.service
+Before=cloud-final.service
+ConditionPathExists=!/var/lib/codesandbox/packages-ready
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/share/codesandbox/firstboot.sh
+RemainAfterExit=yes
+TimeoutStartSec=600

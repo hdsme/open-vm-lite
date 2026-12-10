@@ -1,0 +1,90 @@
+[
+  {
+    "name": "libgdbm-compat4",
+    "version": "1.23-3",
+    "url": "https://ftp.debian.org/debian/pool/main/g/gdbm/libgdbm-compat4_1.23-3_amd64.deb",
+    "sha256": "4af36a590b68d415a78d9238b932b6a4579f515ec8a8016597498acff5b515a4",
+    "size": 48156,
+    "file": "libgdbm-compat4_1.23-3_amd64.deb"
+  },
+  {
+    "name": "git",
+    "version": "1:2.39.5-0+deb12u3",
+    "url": "https://ftp.debian.org/debian/pool/main/g/git/git_2.39.5-0+deb12u3_amd64.deb",
+    "sha256": "637a85ddd6247fab13bdd0592f2f39aff04ce4dbf0655d3ab553ac359a38ce6f",
+    "size": 7264380,
+    "file": "git_2.39.5-0+deb12u3_amd64.deb"
+  },
+  {
+    "name": "git-man",
+    "version": "1:2.39.5-0+deb12u3",
+    "url": "https://ftp.debian.org/debian/pool/main/g/git/git-man_2.39.5-0+deb12u3_all.deb",
+    "sha256": "904dbd8dbc3db34c6780fb0abfe35816d4a90a490126ef0a055a77a0c5dcab82",
+    "size": 2053236,
+    "file": "git-man_2.39.5-0+deb12u3_all.deb"
+  },
+  {
+    "name": "keyutils",
+    "version": "1.6.3-2",
+    "url": "https://ftp.debian.org/debian/pool/main/k/keyutils/keyutils_1.6.3-2_amd64.deb",
+    "sha256": "5d601db221361b767869ff9d506fb6212c735d6ac16d8fd53c6538dc72cbed17",
+    "size": 54456,
+    "file": "keyutils_1.6.3-2_amd64.deb"
+  },
+  {
+    "name": "liberror-perl",
+    "version": "0.17029-2",
+    "url": "https://ftp.debian.org/debian/pool/main/libe/liberror-perl/liberror-perl_0.17029-2_all.deb",
+    "sha256": "5a466348531b9c38c8e5ccb18c231f27a98b9fdab61b37ea22592553de5d2ced",
+    "size": 29032,
+    "file": "liberror-perl_0.17029-2_all.deb"
+  },
+  {
+    "name": "libwbclient0",
+    "version": "2:4.17.12+dfsg-0+deb12u4",
+    "url": "https://ftp.debian.org/debian/pool/main/s/samba/libwbclient0_4.17.12+dfsg-0+deb12u4_amd64.deb",
+    "sha256": "5d3cd7c22cfab552afcd0cfc514890a4ac1498507693b1262f3de8af47ab3bc4",
+    "size": 54740,
+    "file": "libwbclient0_4.17.12+dfsg-0+deb12u4_amd64.deb"
+  },
+  {
+    "name": "libtalloc2",
+    "version": "2.4.0-f2",
+    "url": "https://ftp.debian.org/debian/pool/main/t/talloc/libtalloc2_2.4.0-f2_amd64.deb",
+    "sha256": "2cbba68ca13003a0da794f5bcc44d95d0a191514fdd2d2764858b37215f0867c",
+    "size": 25616,
+    "file": "libtalloc2_2.4.0-f2_amd64.deb"
+  },
+  {
+    "name": "cifs-utils",
+    "version": "2:7.0-2+deb12u1",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/c/cifs-utils/cifs-utils_7.0-2+deb12u1_amd64.deb",
+    "sha256": "f4ef17caf566629c30a0b841332d9abbf60667fb40e6dd2dfc4372edda78db3e",
+    "size": 92800,
+    "file": "cifs-utils_7.0-2+deb12u1_amd64.deb"
+  },
+  {
+    "name": "libperl5.36",
+    "version": "5.36.0-7+deb12u4",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/p/perl/libperl5.36_5.36.0-7+deb12u4_amd64.deb",
+    "sha256": "ed8480b621ad574c25aea30d36194d0133ea74093756ecbe3dff157d0510ef7f",
+    "size": 4207640,
+    "file": "libperl5.36_5.36.0-7+deb12u4_amd64.deb"
+  },
+  {
+    "name": "perl",
+    "version": "5.36.0-7+deb12u4",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/p/perl/perl_5.36.0-7+deb12u4_amd64.deb",
+    "sha256": "67e7a883c5d835939638f89a750799282df243ac1446281aa92ef9e19300940b",
+    "size": 239392,
+    "file": "perl_5.36.0-7+deb12u4_amd64.deb"
+  },
+  {
+    "name": "perl-modules-5.36",
+    "version": "5.36.0-7+deb12u4",
+    "url": "https://deb.debian.org/debian-security/pool/updates/main/p/perl/perl-modules-5.36_5.36.0-7+deb12u4_all.deb",
+    "sha256": "3ed38ffa8320e9bf7597cefa01b6a6ace4a08ccc77cdfd15ef7d8b711dea7166",
+    "size": 2817356,
+    "file": "perl-modules-5.36_5.36.0-7+deb12u4_all.deb"
+  }
+]

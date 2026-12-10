@@ -1,0 +1,157 @@
+name: Open VM Lite — Windows portable release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-vm-lite-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Windows x64 portable
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_TARGET_DIR: target
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+      - name: Validate version
+        id: version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+          $version = ($metadata.packages | Where-Object name -eq 'open-vm-lite').version
+          if (-not $version) { throw "Missing package version" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag must match Cargo.toml version v$version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Check and test
+        shell: pwsh
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build portable executable (static CRT)
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = "target/x86_64-pc-windows-msvc/release/open-vm-lite.exe"
+          $actual = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or $actual -ne "open-vm-lite ${{ steps.version.outputs.version }}") { throw "Executable version mismatch: $actual" }
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package Windows portable files
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist, staging | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/open-vm-lite.exe dist/open-vm-lite.exe
+          Copy-Item dist/open-vm-lite.exe, README.md, RELEASE-NOTES.md, scripts/enable-host.ps1 staging/
+          $zip = "dist/open-vm-lite-v$env:VERSION-windows-x64-portable.zip"
+          Compress-Archive -Path staging/* -DestinationPath $zip -CompressionLevel Optimal -Force
+          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content -Encoding ascii dist/SHA256SUMS-windows.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: open-vm-lite-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  guest:
+    name: Offline Debian 12 guest image
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install image build tools (CI only)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-utils e2fsprogs
+      - name: Rebuild pinned guest and verify filesystem
+        run: |
+          python3 scripts/build-release-image.py --output dist/debian12.vhdx
+          cp guest/debian12-packages.json dist/debian12-packages.json
+          cp guest/debian12-source.json dist/debian12-source.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: open-vm-lite-debian12
+          path: dist/*
+          compression-level: 6
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [windows, guest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: open-vm-lite-windows-x64
+          path: release
+      - uses: actions/download-artifact@v7
+        with:
+          name: open-vm-lite-debian12
+          path: release
+      - name: Check release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c SHA256SUMS-windows.txt
+          sha256sum -c debian12.vhdx.sha256
+          test -s open-vm-lite.exe
+          test -s debian12-packages.json
+          test -s debian12-source.json
+          for f in *; do test "$(stat -c %s "$f")" -lt 2147483648; done
+      - name: Publish versioned release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "v$VERSION"
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Open VM Lite v$VERSION" \
+            --notes-file RELEASE-NOTES.md --prerelease
