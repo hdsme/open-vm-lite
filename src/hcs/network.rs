@@ -25,6 +25,34 @@ pub fn valid_guid(s: &str) -> bool {
             }
         })
 }
+// Older HNS responses may use VirtualNetwork instead of HostComputeNetwork.
+// Never accept an absent, invalid, or contradictory network identifier.
+#[cfg(any(windows, test))]
+fn verify_endpoint_network(v: &Value, expected: &str) -> anyhow::Result<()> {
+    use anyhow::bail;
+    let mut found = false;
+    for key in ["HostComputeNetwork", "VirtualNetwork"] {
+        if let Some(value) = v.get(key) {
+            if value.is_null() || value.as_str() == Some("") {
+                continue;
+            }
+            let actual = value.as_str().unwrap_or("").trim_matches(['{', '}']);
+            if !valid_guid(actual) || !actual.eq_ignore_ascii_case(expected) {
+                bail!("HCN endpoint network mismatch: expected {expected}, {key}={value}; endpoint properties={v}");
+            }
+            found = true;
+        }
+    }
+    if !found {
+        bail!("HCN endpoint network ID missing: expected {expected}; endpoint properties={v}");
+    }
+    Ok(())
+}
+#[cfg(any(windows, test))]
+fn query_schema() -> &'static str {
+    r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#
+}
+
 impl Network {
     pub fn valid(&self) -> bool {
         valid_guid(&self.network_id)
@@ -250,7 +278,7 @@ mod windows {
             let mut props = ptr::null_mut();
             let mut e = ptr::null_mut();
             let f = if endpoint { self.qe } else { self.qn };
-            let hr = unsafe { f(h.h, wide("{}").as_ptr(), &mut props, &mut e) };
+            let hr = unsafe { f(h.h, wide(query_schema()).as_ptr(), &mut props, &mut e) };
             let props = take(props);
             result("HcnQuery", hr, e)?;
             Ok(serde_json::from_str(&props)?)
@@ -258,14 +286,10 @@ mod windows {
         fn verify(&self, h: &Guard, name: &str, endpoint: bool, network_id: &str) -> Result<()> {
             let v = self.query(h, endpoint)?;
             if v["Name"].as_str() != Some(name) {
-                bail!("HCN resource ownership mismatch: expected {name}");
+                bail!("HCN resource ownership mismatch: expected {name}; properties={v}");
             }
-            if endpoint
-                && !v["HostComputeNetwork"]
-                    .as_str()
-                    .is_some_and(|s| s.trim_matches(['{', '}']).eq_ignore_ascii_case(network_id))
-            {
-                bail!("HCN endpoint belongs to a different network");
+            if endpoint {
+                verify_endpoint_network(&v, network_id)?;
             }
             Ok(())
         }
@@ -367,17 +391,60 @@ mod windows {
         }
         Ok(())
     }
+    pub fn inspect(n: &Network) -> Result<Value> {
+        let a = Api::load()?;
+        let network = a
+            .open(&Guid::parse(&n.network_id)?, false)?
+            .map(|h| a.query(&h, false))
+            .transpose()?;
+        let endpoint = a
+            .open(&Guid::parse(&n.endpoint_id)?, true)?
+            .map(|h| a.query(&h, true))
+            .transpose()?;
+        Ok(json!({"expected":n,"network":network,"endpoint":endpoint}))
+    }
     pub fn check() -> Result<()> {
         let _ = Api::load()?;
         Ok(())
     }
 }
 #[cfg(windows)]
-pub use windows::{check, ensure, exists, new_id, new_network, remove};
+pub use windows::{check, ensure, exists, inspect, new_id, new_network, remove};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const NID: &str = "abcdef12-3456-4789-8123-abcdef123456";
+    #[test]
+    fn query_uses_explicit_hcn_v2() {
+        let v: Value = serde_json::from_str(query_schema()).unwrap();
+        assert_eq!(v["SchemaVersion"], json!({"Major":2,"Minor":0}));
+    }
+    #[test]
+    fn endpoint_accepts_v2_and_legacy_network_keys() {
+        for value in [
+            json!({"HostComputeNetwork":NID}),
+            json!({"VirtualNetwork":format!("{{{}}}", NID.to_uppercase())}),
+            json!({"HostComputeNetwork":"","VirtualNetwork":NID}),
+            json!({"HostComputeNetwork":NID,"VirtualNetwork":NID}),
+        ] {
+            assert!(verify_endpoint_network(&value, NID).is_ok());
+        }
+    }
+    #[test]
+    fn endpoint_rejects_missing_invalid_or_conflicting_network_ids() {
+        let other = "00000000-0000-4000-8000-000000000001";
+        for value in [
+            json!({}),
+            json!({"HostComputeNetwork":other}),
+            json!({"VirtualNetwork":other}),
+            json!({"HostComputeNetwork":NID,"VirtualNetwork":other}),
+            json!({"HostComputeNetwork":"bad","VirtualNetwork":NID}),
+            json!({"HostComputeNetwork":42}),
+        ] {
+            assert!(verify_endpoint_network(&value, NID).is_err());
+        }
+    }
     #[test]
     fn dedicated_network_and_endpoint() {
         let n = Network {

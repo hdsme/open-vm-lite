@@ -99,7 +99,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $offline.network -ne $null -or $offline.vm.VirtualMachine.Devices.NetworkAdapters -ne $null) {
             throw "Console-only VM must not have networking"
           }
-          foreach ($command in @('init','start','stop','down','console','shell','exec','mount','unmount','stats','code','forward')) {
+          foreach ($command in @('init','start','stop','down','console','shell','exec','mount','unmount','stats','code','forward','network-info')) {
             & $exe $command --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "CLI help failed: $command" }
           }

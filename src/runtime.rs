@@ -59,8 +59,10 @@ pub fn start(home: &Path, s: &State, boot_timeout: u32) -> Result<()> {
         if result.is_err() && !existed && !s.console_only {
             // Do not remove a live network after a console-only error or failed VM cleanup.
             if hcs::status_persistent(&s.name).is_ok_and(|p| p["State"] == "Stopped") {
-                if let Err(e) = net_host("network_cleanup", s) {
-                    eprintln!("NAT cleanup: {e}");
+                if s.network.internet {
+                    if let Err(e) = net_host("network_cleanup", s) {
+                        eprintln!("NAT cleanup: {e}");
+                    }
                 }
                 if let Err(e) = hcs::network::remove(&s.network) {
                     eprintln!("Network cleanup: {e}; use down");
@@ -117,7 +119,9 @@ pub fn remove_network(s: &State) -> Result<()> {
         if s.console_only {
             return Ok(());
         }
-        net_host("network_cleanup", s)?;
+        if s.network.internet {
+            net_host("network_cleanup", s)?;
+        }
         hcs::network::remove(&s.network)
     }
     #[cfg(not(windows))]
@@ -146,5 +150,17 @@ pub fn interactive(s: &State) -> Result<()> {
     {
         let _ = s;
         bail!("HCS runtime requires Windows")
+    }
+}
+
+pub fn network_info(s: &State) -> Result<Value> {
+    #[cfg(windows)]
+    {
+        hcs::network::inspect(&s.network)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        bail!("HCN runtime requires Windows")
     }
 }

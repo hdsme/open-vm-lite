@@ -24,3 +24,8 @@ Run elevated Windows PowerShell:
 The optional serial password is generated at init and stored in the protected seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See README for setup, cleanup, networking, mount security and the real Windows smoke-test script.
 
 Do not enable Hyper-V-All or WSL for this backend. The included enable-host.ps1 only enables VirtualMachinePlatform and OpenSSH if needed. The app does not change optional features automatically. The CLI is not Authenticode signed. Debian packages are subject to their respective licenses; see the repository guest package/source manifests and Debian cloud image archive.
+
+
+### HCN endpoint compatibility fix
+
+Request HCN property schema 2.0 explicitly, recognize legacy VirtualNetwork network linkage without weakening GUID validation, add read-only network-info diagnostics, and skip irrelevant NAT cleanup for offline sandboxes. Existing state is retained. Windows runtime retest is pending.

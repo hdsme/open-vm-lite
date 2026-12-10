@@ -29,6 +29,8 @@ enum Action {
     Doctor,
     /// Check native ComputeCore.dll exports without creating a VM.
     HcsCheck,
+    /// Inspect only the HCN network and endpoint recorded in this sandbox.
+    NetworkInfo,
     /// Experimental ephemeral HCS VM; does not require the Hyper-V module.
     HcsProbe {
         #[arg(long, default_value_t = 256)]
@@ -147,7 +149,14 @@ fn host(action: &str, vars: &[(&str, &str)]) -> Result<String> {
         .output()
         .context("launch Windows PowerShell")?;
     if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        bail!(
+            "Host action {action} failed ({}): {} {}",
+            out.status,
+            stderr.trim(),
+            stdout.trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -495,6 +504,10 @@ fn main() -> Result<()> {
         Action::HcsSchema { console_only } => println!(
             "{}",
             serde_json::to_string_pretty(&hcs::schema_example(console_only)?)?
+        ),
+        Action::NetworkInfo => println!(
+            "{}",
+            serde_json::to_string_pretty(&runtime::network_info(&state(&home)?)?)?
         ),
         Action::HcsCheck => println!("{}", serde_json::to_string_pretty(&hcs::check()?)?),
         Action::HcsProbe {

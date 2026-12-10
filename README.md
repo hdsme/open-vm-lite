@@ -111,3 +111,8 @@ No CI guest image build/download/upload. The existing VHDX and its checksum are 
 - https://learn.microsoft.com/en-us/windows-server/networking/technologies/hcn/hcn-scenarios
 - https://github.com/microsoft/hcsshim
 - https://code.visualstudio.com/docs/remote/ssh
+
+
+### HCN endpoint troubleshooting (Windows 19045)
+
+If start reports an endpoint network mismatch, keep the existing state and VHDX. The updated HCN query explicitly requests schema 2.0 and recognizes the legacy VirtualNetwork field as well as HostComputeNetwork. Missing, malformed or contradictory GUIDs still fail closed. Use open-vm-lite network-info to inspect only the recorded network and endpoint; it does not modify them. Retry start with the updated executable; an existing valid network/endpoint is reused. If necessary, down removes only verified owned resources and preserves the disk. No HNS reset or WSL network deletion is needed. Actual runtime retest is required.
