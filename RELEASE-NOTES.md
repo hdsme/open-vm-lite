@@ -69,3 +69,8 @@ Clean Windows 19045 init, Debian boot, valid cloud-config, automatic offline dpk
 ### Internet by default and existing guest migration
 
 Network-enabled init now enables outbound WinNAT and IPv4 DNS by default, with --offline as an explicit opt-out. The internet command upgrades an existing network-enabled sandbox without replacing its original disk, seed or keys. It configures the guest through pinned SSH and persistent systemd-networkd settings, and applies the route and DNS live. Foreign NAT configurations and overlapping host routes remain protected. Added NAT ownership mock tests, init mode tests and DNS/HTTPS restart checks in the Windows smoke script. Real WinNAT and in-place guest migration still require Windows runtime verification.
+
+
+### Windows CRLF guest script compatibility
+
+Windows runtime migration reported /bin/sh: set: Illegal option - after host NAT succeeded. Embedded guest scripts now normalize CRLF to LF before SSH execution and cloud-init injection, and .gitattributes enforces LF for Linux guest files. A regression reproduces the shell failure and verifies the normalized command executes successfully. Existing NAT, disk and SSH identity are retained; retry internet after updating the EXE.

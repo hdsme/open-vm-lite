@@ -1,0 +1,6 @@
+# Linux guest files must retain LF even on Windows/autocrlf checkouts.
+guest/*.sh text eol=lf
+guest/*.service text eol=lf
+guest/*.conf text eol=lf
+guest/*.cfg text eol=lf
+scripts/*.py text eol=lf

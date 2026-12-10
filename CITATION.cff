@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use Open VM Lite, please cite this software and record the exact source commit used."
+type: software
+title: "Open VM Lite"
+authors:
+  - name: "hdsme"
+version: "1.0.0"
+repository-code: "https://github.com/hdsme/open-vm-lite"
+url: "https://github.com/hdsme/open-vm-lite"
+abstract: "A portable Rust CLI for persistent Debian Linux development virtual machines on Windows using native HCS and HCN APIs, standard SSH, and optional VS Code Remote - SSH integration."
+keywords:
+  - virtualization
+  - Windows
+  - Linux
+  - Rust
+  - HCS
+  - HCN
+  - remote development

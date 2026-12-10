@@ -240,6 +240,17 @@ fn checked(cmd: &mut Command) -> Result<()> {
     }
     Ok(())
 }
+// Embedded shell files may be checked out with Windows CRLF. Never send CR
+// characters to POSIX sh or write a CRLF script into a Linux guest.
+fn guest_script_lf(script: &str) -> String {
+    script
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+fn guest_script_command(script: &str) -> String {
+    format!("sudo -n /bin/sh -c {}", quote(&guest_script_lf(script)))
+}
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -445,7 +456,7 @@ fn enable_internet(home: &Path) -> Result<()> {
     runtime::net_host("network_host", &s)
         .context("Host NAT setup failed; retry internet after resolving the host error")?;
     let script = include_str!("../guest/enable-internet.sh");
-    remote(home,&format!("sudo -n /bin/sh -c {}",quote(script)))
+    remote(home, &guest_script_command(script))
         .context("Host NAT enabled; guest network migration failed. Retry internet; VHDX and SSH keys are preserved")?;
     println!("Internet enabled. Test with: open-vm-lite exec curl -I --max-time 20 https://update.code.visualstudio.com/");
     Ok(())
@@ -476,7 +487,7 @@ fn with_guest_installer(config: &str, installer: &str) -> Result<String> {
     if !before.contains("\nwrite_files:\n") {
         bail!("cloud-init template is missing write_files");
     }
-    let content = installer
+    let content = guest_script_lf(installer)
         .lines()
         .map(|line| format!("      {line}\n"))
         .collect::<String>();
@@ -854,6 +865,42 @@ mod tests {
             "/workspace/",
         ] {
             assert!(validate_target(p).is_err());
+        }
+    }
+    #[test]
+    fn guest_shell_scripts_survive_windows_checkout() {
+        let lf = include_str!("../guest/enable-internet.sh").replace("\r\n", "\n");
+        let crlf = format!("\u{feff}{}", lf.replace('\n', "\r\n"));
+        assert_eq!(guest_script_lf(&crlf), lf);
+        assert_eq!(guest_script_command(&crlf), guest_script_command(&lf));
+        assert!(!guest_script_command(&crlf).contains('\r'));
+        let template="#cloud-config\nwrite_files:\n  - path: /etc/example\n    content: test\nruncmd:\n  - [true]\n";
+        assert_eq!(
+            with_guest_installer(template, &crlf).unwrap(),
+            with_guest_installer(template, &lf).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            // No root or network: reproduce the failing dash command and verify
+            // the same quote + normalization path used by the real SSH command.
+            let fixture = "set -eu\r\nprintf '%s\\n' 'guest ready'\r\n";
+            let bad = Command::new("/bin/sh")
+                .args(["-c", fixture])
+                .output()
+                .unwrap();
+            assert!(!bad.status.success());
+            let cmd = guest_script_command(fixture);
+            let output = Command::new("/bin/sh")
+                .args(["-c", cmd.strip_prefix("sudo -n ").unwrap()])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            assert_eq!(output.stdout, b"guest ready\n");
+            let syntax = Command::new("/bin/sh")
+                .args(["-n", "-c", &guest_script_lf(&crlf)])
+                .output()
+                .unwrap();
+            assert!(syntax.status.success(), "{:?}", syntax);
         }
     }
     #[test]
