@@ -1,31 +1,26 @@
-# Open VM Lite 1.0.0
+# Open VM Lite 1.0.0 — Native HCS
 
-Initial standalone Windows x64 release. **Experimental pre-release:** Windows 10 Enterprise LTSC 2019 (build 17763) is the compatibility target, not an end-to-end certified platform yet.
+**Experimental pre-release.** Replaces the previous Hyper-V management backend with native HCS/HCN. Windows 10 Pro build 19045 successfully created and started a 512 MiB VHDX-backed VM without Hyper-V management. Full guest boot, serial login, HCN networking, persistent lifecycle, SSH, mounts and Windows LTSC 1809 compatibility still require Windows end-to-end verification.
 
-- Native Hyper-V backend, no WSL or Docker.
-- Single Linux VM, 512 MiB default memory, 1 vCPU with CPU cap.
-- SSH shell and exec, CIFS source mounts, localhost SSH forwarding.
-- VS Code Remote SSH configuration.
-- Portable executable with static MSVC CRT.
+- Native HCS persistent lifecycle, no application daemon.
+- Dedicated HCN internal network, optional internet NAT, no WSL/Docker network reuse.
+- SSH coding shell, exec, port forwarding, CIFS mounts and VS Code SSH config.
+- COM1 live logs and interactive serial terminal; optional network-free console-only VM.
+- Fixed 256–2048 MiB memory (512 MiB default), 1 vCPU.
+- Portable Windows EXE with static MSVC CRT. Same-version Windows assets are overwritten by CI.
 
 ## Download and run
 
-1. Download the Windows portable ZIP, then download [**debian12.vhdx**](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/debian12.vhdx) separately into the same extracted folder. The existing guest image is reused; it is not rebuilt or uploaded by the Windows release workflow.
-2. Verify the Windows EXE/ZIP checksums in SHA256SUMS-windows.txt; use the original guest image checksum if provided with the image.
-3. In elevated Windows PowerShell, inspect and run enable-host.ps1 if Hyper-V/OpenSSH are not enabled, then restart Windows.
-4. Run .\open-vm-lite.exe doctor, then .\open-vm-lite.exe init --memory 512.
-5. Run .\open-vm-lite.exe start and .\open-vm-lite.exe shell.
+Download the portable ZIP or EXE, then download [**debian12.vhdx**](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/debian12.vhdx) separately alongside the executable. The existing guest image is reused and is not built/downloaded/uploaded by CI. Verify the Windows checksums and original guest image checksum if available.
 
-For VS Code Remote, initialize with at least 1024 MiB and ensure the host has enough free memory. The guest image is separate to keep the executable and Windows ZIP small. Runtime prerequisites are Windows Hyper-V and OpenSSH, not Rust, Docker, WSL or QEMU.
+Run elevated Windows PowerShell:
 
-See README for mount permissions, networking, image provenance and current security limitations. Do not use for hostile code. The CLI is not Authenticode-signed. The guest consists of Debian packages under their respective licenses; see the package/source manifests in the repository, https://www.debian.org/distrib/packages and the official Debian cloud image archive.
+    .\open-vm-lite.exe doctor
+    .\open-vm-lite.exe hcs-check
+    .\open-vm-lite.exe init --memory 512 --serial-login
+    .\open-vm-lite.exe start --boot-timeout 90
+    .\open-vm-lite.exe shell
 
+The optional serial password is generated at init and stored in the protected seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See README for setup, cleanup, networking, mount security and the real Windows smoke-test script.
 
-## Experimental HCS diagnostics
-
-The next build includes native `hcs-check` and `hcs-probe` commands for testing ComputeCore and creating an empty disposable VM with the existing VirtualMachinePlatform setup. Run these before enabling full Hyper-V if testing minimal prerequisites. The ordinary VM lifecycle still uses the existing Hyper-V backend. See README for optional VHDX start probing and limitations.
-
-
-### HCS storage ACL fix
-
-Grant the HCS VM identity access to the temporary VHDX before starting the VM and revoke that access during cleanup. Addresses Synthetic Storage access denied (0x80070005) on Windows 10 Pro 19045. No additional Windows features or guest image download are needed. Runtime retest is pending.
+Do not enable Hyper-V-All or WSL for this backend. The included enable-host.ps1 only enables VirtualMachinePlatform and OpenSSH if needed. The app does not change optional features automatically. The CLI is not Authenticode signed. Debian packages are subject to their respective licenses; see the repository guest package/source manifests and Debian cloud image archive.

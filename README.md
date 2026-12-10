@@ -1,109 +1,113 @@
-# Open VM Lite 1.0.0 — standalone Windows Linux sandbox
+# Open VM Lite
 
-One Rust CLI for a single headless Debian Linux VM on Windows 10 Enterprise LTSC 2019 x64 (17763). No WSL, Docker, GUI, application daemon or external VMM at runtime. Uses native Hyper-V and Windows OpenSSH. The development/build machine may be Linux; Windows deployment does not use WSL.
+A portable Rust CLI for a persistent Debian Linux coding sandbox on Windows x64. Uses native Host Compute System (HCS) and Host Compute Network (HCN) APIs, not Hyper-V PowerShell management, WSL, Docker, QEMU or a custom VMM. No application daemon or GUI is needed. The executable dynamically loads system ComputeCore.dll and ComputeNetwork.dll. PowerShell is used only for host diagnostics, network IP/NAT and SMB/firewall configuration.
 
-**Status: experimental.** Rust tests run on Linux. Hyper-V, cloud-init boot, SMB and VS Code end-to-end still need testing on Windows 17763. Do not use for adversarial workloads yet.
+**Experimental pre-release.** Empty HCS VM creation and VHDX-attached start (512 MiB, 1 vCPU) succeeded on Windows 10 Pro 19045 with VirtualMachinePlatform enabled and Hyper-V management disabled. Persistent VM lifecycle, HCN networking, console login, Debian userspace boot, cloud-init, SSH, SMB and VS Code need actual Windows runtime verification. Windows 10 LTSC 2019 (17763) remains a compatibility target, not a certified platform. Do not use for adversarial workloads.
 
-## Host setup
-Run PowerShell as Administrator. Inspect and run scripts/enable-host.ps1 explicitly, reboot, then run open-vm-lite doctor. This enables full Hyper-V (not merely WHP); it does not install WSL or Docker. OpenSSH capability may need Windows Update or matching offline feature media on LTSC. The CLI itself does not enable Windows features automatically.
+## Requirements
 
-Build on Windows with stable Rust and MSVC build tools: `cargo build --release --locked`. The distributable is open-vm-lite.exe plus a prepared Debian VHDX. Rust is not needed on the end-user machine. The release has not yet been tested on Windows.
+- Windows x64 with a running hypervisor and Host Compute Service (vmcompute). HCN networking additionally needs Host Network Service (hns).
+- VirtualMachinePlatform enabled where supported. No additional Hyper-V Management module, VMMS, WHP or WSL installation is requested.
+- Windows OpenSSH Client and ssh-keygen for guest provisioning and SSH.
+- Administrator PowerShell for VM/network lifecycle; the CLI never enables features automatically.
+- Prepared Debian VHDX next to the EXE (download link in GitHub Release Notes).
 
-## Guest image
-Local prepared artifact: `artifacts/debian12.vhdx` (Debian 12 official generic amd64 cloud build 20261209-2687, dynamic VHDX, 3 GiB virtual disk). The image uses the generic kernel with Hyper-V and CIFS support and NoCloud datasource. Git, CIFS utilities and keyutils are staged as verified Debian packages with their dependencies; a first-boot systemd service installs them offline before cloud-final. First-boot installation and actual VM boot must still be tested on Windows. See `artifacts/debian12.vhdx.sha256` and `artifacts/debian12-packages.json` for checksums and package manifest. The unmodified converted base is `artifacts/debian12-base.vhdx`, which does not include the staged packages.
+Only if required, inspect/run enable-host.ps1 as Administrator to enable VirtualMachinePlatform and OpenSSH. Reboot if Windows requests it. The script does not enable Hyper-V-All. On an OS where VirtualMachinePlatform is unavailable, it fails explicitly.
 
-For a conventional rebuild, `scripts/prepare-image.sh` uses qemu-img and virt-customize on a separate Linux build machine. The local artifact was prepared rootlessly using QEMU and debugfs instead because sudo and libguestfs were not available. QEMU, debugfs and libguestfs are not runtime requirements on Windows. Image download and preparation are not automatic in the CLI.
+## Quick start (SSH coding shell)
 
-## Usage (elevated PowerShell)
-    open-vm-lite doctor
-    open-vm-lite init --image C:\Images\debian12.vhdx --memory 512
-    open-vm-lite start
-    open-vm-lite shell
-    open-vm-lite exec -- uname -a
-    open-vm-lite stats
-    open-vm-lite stop
-
-Use --internet at init to opt into WinNAT; without it the private internal network has no default route (not a security firewall). WinNAT may permit LAN access; this MVP does not claim network isolation from LAN when enabled. Existing WinNAT causes a safe refusal. The fixed 192.168.230.0/24 network must not conflict with VPNs or routes.
-
-RAM is fixed, 256–2048 MiB; default 512 MiB, one vCPU capped at 70%. Startup requires guest RAM + 1152 MiB available host RAM. For VS Code choose 1024 MiB or higher at init and free host RAM first. No idle shutdown or live resize yet. Hyper-V system services remain available even when the app exits. Disk capacity comes from imported VHDX, no hard disk quota yet.
-
-## Mount
-Create a dedicated non-admin local Windows account with a password and explicitly grant it NTFS permissions only to the intended source folder. Do not use personal/admin credentials. Mount from an elevated CLI:
-    open-vm-lite mount D:\Projects\app /workspace --account "COMPUTER\sandboxshare"
-    open-vm-lite mount D:\Datasets /mnt/data --account "COMPUTER\sandboxshare" --readonly
-    open-vm-lite unmount /workspace
-
-CIFS prompts for password in guest; no password stored by CLI. Share-level read or change permission is enforced, and an interface/IP-scoped allow firewall rule is created. Existing firewall rules and existing Windows shares are not changed, so review their exposure. SMB share is not inherently bound to one interface. Guest developer has sudo for development; it is not an untrusted-code security boundary inside the guest. Existing shares and host services may be reachable on the private host interface. Mounts are not automatically restored after guest reboot; unmount then mount again. Explicitly unmount before shutdown if no longer needed. Native Linux permissions, symlinks and file watchers may differ on NTFS/CIFS. Keep node_modules, Python venv, build caches and VS Code Server on native ext4 manually.
-
-## VS Code
-Run open-vm-lite code, set VS Code Remote SSH setting remote.SSH.configFile to the printed dedicated SSH config, connect to open-vm-lite and open /workspace. This does not modify global settings or launch VS Code yet. Remote SSH installs its own server; internet or a locally downloaded server may be needed. Windows client version must itself support LTSC 1809.
-
-Forward foreground SSH tunnel: open-vm-lite forward 3000 3000 (Ctrl+C closes it). Guest application listens on guest loopback or all guest interfaces.
-
-## Limitations / recovery
-Only one VM, fixed name OpenVMLite. No automatic cleanup command yet. Init copies image and creates keys/seed before provisioning; failed init may leave files in the state directory. Inspect Hyper-V VM, switch and NAT and remove only resources belonging to this app if necessary. Do not delete state while VM exists. Seed contains guest host private key, protected by restricted state directory ACL. Default state is %LOCALAPPDATA%\OpenVMLite. No source directory or account credentials should be exposed implicitly; existing Windows services/shares must be reviewed before using untrusted code. No automatic mount restoration, volume command, snapshot, OCI, Docker API or container orchestration.
-
-## References
-- https://github.com/libracoder/kiri — CLI/runtime design
-- https://github.com/microsoft/hcsshim — legacy LCOW/utility VM design
-- https://github.com/insula-rs/libwhp — possible future WHP backend
-- https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/setup-nat-network
-- https://code.visualstudio.com/docs/remote/ssh
-
-No upstream source has been copied or vendored.
-
-## Windows portable release
-
-The GitHub Actions workflow `.github/workflows/release.yml` builds a static-CRT Windows x64 CLI on Windows Server 2022 and uploads a ZIP and EXE as build artifacts. Pushing to the default branch (main/master), pushing a matching version tag, or running the workflow manually on the default branch or a matching tag publishes the Windows EXE, portable ZIP and their SHA-256 checksums to the release version from Cargo.toml (for example `v1.0.0`). Existing releases are updated in place using `gh release upload --clobber`; only these three Windows assets are replaced. A missing release is created as a pre-release. The Debian guest is not built, downloaded or uploaded by GitHub Actions; its existing download link is provided in the release notes. Pull requests and non-default branch builds do not publish releases. Release jobs are serialized per version, and superseded branch builds skip publication. Existing version tags are not moved; the release notes record the actual build commit and workflow run. Do not rerun an old tag build if you want to retain the newer same-version binaries. Immutable releases cannot be overwritten; an upload failure is reported by CI. The update is not atomic because GitHub deletes matching old assets before re-uploading them. The release is marked experimental until the actual Windows 17763 boot, mount and VS Code tests pass.
-
-Extract the portable ZIP, use the guest image link in the GitHub release notes to download `debian12.vhdx` alongside `open-vm-lite.exe`, and run from elevated Windows PowerShell:
-
-    .\open-vm-lite.exe doctor
-    .\open-vm-lite.exe init --memory 512
-    .\open-vm-lite.exe start
-    .\open-vm-lite.exe shell
-
-The image is copied to persistent state, not modified in place. Use `--image` to specify another VHDX. The default state directory is %LOCALAPPDATA%\OpenVMLite; use `--home` or OPEN_VM_LITE_HOME consistently to choose another persistent directory. This is portable software, not a zero-prerequisite or zero-state application.
-
-The pinned image build script uses `guest/debian12-source.json` and `guest/debian12-packages.json` to verify exact upstream checksums. It fails rather than substituting a changed or missing upstream file. To rebuild locally without downloading cached sources again:
-
-    python3 scripts/build-release-image.py --output dist/debian12.vhdx --cached-image artifacts/debian-12-generic-amd64.qcow2 --cached-packages /path/to/verified-debs
-
-New GitHub Releases publish Windows EXE/ZIP assets only; the existing Debian VHDX is reused separately. GitHub Releases are used instead of a container registry. No Docker image is needed. No GitHub token secret is required beyond the workflow's scoped GITHUB_TOKEN.
-
-
-### Troubleshooting Hyper-V initialization
-
-A running hypervisor is not sufficient: the full Hyper-V platform and PowerShell management module are required. On Windows Pro/Enterprise/Education, run the included enable-host.ps1 as Administrator and restart. Windows Home is not supported by this backend. A doctor result with virtualization/slat null means the hypervisor is already active and those firmware fields are not treated as reliable diagnostics.
-
-If an older executable failed during init after creating keys or copying the image, first confirm no OpenVMLite VM exists with Get-VM -Name OpenVMLite. If no VM exists, rename the incomplete %LOCALAPPDATA%\OpenVMLite directory to a unique backup name before retrying. Do not remove state for an existing VM.
-
-
-## Experimental native HCS probe (minimal Windows features)
-
-This diagnostic path does not use the Hyper-V management module, VMMS, WSL, or a custom VMM. It dynamically loads the system copy of ComputeCore.dll, uses HCS schema 2.1, and operates on a uniquely named disposable VM. HCS API availability does not prove that the VM can be created with VirtualMachinePlatform alone, especially on Windows build 17763.
-
-Run in elevated Windows PowerShell on a host with vmcompute already running:
+In elevated PowerShell, alongside open-vm-lite.exe and debian12.vhdx:
 
     .\open-vm-lite.exe doctor
     .\open-vm-lite.exe hcs-check
+    .\open-vm-lite.exe init --memory 512 --serial-login
+    .\open-vm-lite.exe start --boot-timeout 90
+    .\open-vm-lite.exe shell
+
+The shell opens a full SSH PTY in /workspace. Exit the shell with exit; the VM remains running. Without --serial-login, only SSH key login is provisioned. --serial-login additionally generates a random local serial login credential; save the password shown at init. SSH password authentication remains disabled. The password is present in the ACL-restricted seed ISO and guest cloud-init data; treat those files as secrets. Use only if local console access is wanted.
+
+For network-enabled VMs, init --internet opts into WinNAT and a guest default route. By default no guest internet route is configured. Existing overlapping IPv4 routes or WinNAT configurations are rejected rather than modified. The sandbox uses a dedicated HCN Internal network with 192.168.230.0/24, host .1, guest .2, and a named HCN endpoint; it does not reuse WSL/Docker adapters. HCN adapter naming and behavior need verification on actual Windows. One networked sandbox at a time on this subnet.
+
+## Serial console / network-free Linux shell
+
+    .\open-vm-lite.exe start --no-wait
+    .\open-vm-lite.exe console --seconds 90
+    .\open-vm-lite.exe console --interactive
+
+The first console mode streams COM1 logs. The interactive mode connects a duplex named pipe to the Linux serial terminal; press Enter for the login prompt, then enter developer and the local password generated by --serial-login. Ctrl+] detaches without stopping the VM. Local serial login is locked by default; alternatively set a password in an already authenticated SSH shell using sudo passwd developer.
+
+If HCN networking fails, test in an independent home with no NIC, no HCN network, and a random local console password:
+
+    $home = "$env:LOCALAPPDATA\OpenVMLite-Console"
+    .\open-vm-lite.exe --home $home init --console-only --memory 512
+    .\open-vm-lite.exe --home $home shell
+    .\open-vm-lite.exe --home $home stop
+
+In console-only mode shell starts the VM and attaches the serial terminal, with no SSH readiness wait. Login may appear only after Debian boots and cloud-init provisions the account. No exec, mount, forward or VS Code SSH in console-only mode. Serial terminal is a diagnostic/rescue path; SSH is preferred for full terminal applications, resizing and interactive development.
+
+## VM lifecycle and coding commands
+
+    .\open-vm-lite.exe stats
+    .\open-vm-lite.exe exec uname -a
+    .\open-vm-lite.exe exec git --version
+    .\open-vm-lite.exe forward 3000 3000
+    .\open-vm-lite.exe code
+    .\open-vm-lite.exe stop
+    .\open-vm-lite.exe down
+
+start waits up to 720 seconds for authenticated SSH, cloud-init boot-finished, /workspace, Git and CIFS tools. --no-wait returns after HCS start. A running HCS VM is not proof of guest boot. On readiness failure the VM remains available for console troubleshooting. stop requests graceful HCS shutdown; stop --force is explicit hard power-off and may lose data. down stops and removes only recorded shares, owned NAT/HCN network and endpoint, preserving disk and SSH identity. If graceful shutdown fails, use sudo poweroff inside the guest before down; force only if necessary.
+
+State lives in %LOCALAPPDATA%\OpenVMLite-HCS (new location to avoid old Hyper-V state). Use --home or OPEN_VM_LITE_HOME consistently for a separate sandbox. Do not delete state while its VM exists. Init copies the image once and generates a NoCloud seed ISO with a pinned SSH host key. State and keys are ACL restricted. Existing legacy state is never automatically migrated or deleted. A failed init may leave a partial directory; inspect and rename it before retrying.
+
+Fixed guest RAM: 256–2048 MiB, default 512 MiB, one vCPU with requested 70% cap. Startup checks guest RAM + 1152 MiB free host RAM. No idle shutdown, live resize or disk quota yet. For VS Code Remote use at least 1024 MiB if host RAM allows. The current image has a small 3 GiB virtual disk; larger coding workloads need a separately enlarged/prepared image.
+
+## Host source directory mount
+
+Create a dedicated, non-admin local Windows account with only the required NTFS access. Run:
+
+    .\open-vm-lite.exe mount D:\Projects\app /workspace --account "COMPUTER\sandboxshare"
+    .\open-vm-lite.exe unmount /workspace
+
+Use --readonly to request a read-only share/mount. CIFS prompts for the account password inside the guest; it is not stored by the CLI. Share permissions and an IP/interface-scoped inbound SMB firewall rule are created. Existing Windows shares, services and firewall rules are not changed. SMB shares are not inherently bound to only one interface. Mounts are session-only and stop/down remove recorded shares; after an external guest shutdown, unmount stale metadata before remounting. Native Linux permissions, symlinks and file watchers can differ on CIFS. Keep node_modules, Python venvs, build caches and VS Code Server on ext4 when possible.
+
+## VS Code Remote SSH
+
+Run open-vm-lite code, set VS Code Remote SSH setting remote.SSH.configFile to the printed dedicated SSH config, connect to open-vm-lite and open /workspace. The command does not modify global VS Code settings. Remote SSH may need a server download through the host or guest. Use a client version compatible with the Windows host.
+
+## Diagnostics and tests
+
     .\open-vm-lite.exe hcs-probe --memory 256
+    .\open-vm-lite.exe hcs-probe --memory 512 --image .\debian12.vhdx --start --boot-timeout 90
+    .\open-vm-lite.exe hcs-schema
+    .\open-vm-lite.exe hcs-schema --console-only
 
-If creation succeeds, an optional storage/start probe copies the existing VHDX to a temporary path before attaching it:
+The ephemeral probe uses a uniquely named VM, grants disk access only to its disposable VHDX copy, and requests termination on last handle closure. It revokes access and deletes the copy after closing the VM. Boot evidence distinguishes kernel output, userspace login/multi-user target, cloud-init output and kernel panic. HCS Running alone is not counted as Debian boot. Missing serial output is unverified.
 
-    .\open-vm-lite.exe hcs-probe --memory 512 --image .\debian12.vhdx --start
+Real end-to-end Windows test with a separate home (requires an existing image, no download):
 
-The probe requests HCS start, reads memory properties, and terminates only its own VM. It does not configure networking, cloud-init ISO, SSH, persistent lifecycle, or prove Debian boot. It closes HCS operation and system handles; the schema requests termination when the last handle closes. It never manipulates existing WSL VMs. No VHDX is needed for the empty probe. Do not interpret started=true as guest boot verification.
+    .\smoke-hcs.ps1 -Exe .\open-vm-lite.exe -Image .\debian12.vhdx
 
-Offline schema validation is available on any build host:
+The script tests init/start/SSH/guest packages/persistent disk across stop-start/SSH config/down. It retains test state and attempts graceful cleanup. Mount and VS Code UI still require separate verification.
 
-    open-vm-lite hcs-probe --schema-only --memory 256
+## Image provenance
 
-GitHub Actions tests schemas and PowerShell parsing on every Windows build. An optional workflow_dispatch input hcs_runtime_probe attempts real empty VM creation on the hosted Windows runner; missing virtualization or HCS services causes a visible failure, not a false pass. Hosted runner results are not certification for Windows 1809. The default init/start/shell commands still use the Hyper-V backend until the native HCS guest path is verified. Do not enable additional features just to run the probe if your goal is testing the existing VirtualMachinePlatform configuration.
+Existing image: Debian 12 generic amd64 official cloud build 20261209-2687, dynamic VHDX, 3 GiB virtual disk. Generic kernel includes Hyper-V drivers, CIFS and serial console (GRUB and kernel ttyS0 115200). Offline Debian packages (Git, CIFS utilities and dependencies) are staged for first-boot installation before cloud-final. Package/source manifests are in guest/. The original VHDX is never modified.
 
-Reference: https://learn.microsoft.com/en-us/virtualization/api/hcs/reference/tutorial and https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference
+To rebuild locally only, with verified cached sources:
 
+    python3 scripts/build-release-image.py --output dist/debian12.vhdx --cached-image artifacts/debian-12-generic-amd64.qcow2 --cached-packages /path/to/verified-debs
 
-### HCS disk access (Windows 19045 runtime finding)
+## Windows portable release
 
-Empty HCS VM creation succeeded on Windows 10 Pro 19045 with VirtualMachinePlatform enabled and the Hyper-V management module disabled. The first VHDX start attempt failed with Synthetic Storage HRESULT 0x80070005 because the VM identity lacked disk access. The updated native probe calls HcsGrantVmAccess with its compute system ID and its private temporary disk path before start, then attempts HcsRevokeVmAccess and deletes the copy after closing the VM handle. It never grants Everyone access or changes the source image ACL. Retest on Windows is required.
+GitHub Actions builds and tests Windows x64 MSVC static CRT, validates HCS/HCN and offline schemas, PowerShell syntax and CLI help, then publishes EXE, portable ZIP and SHA256SUMS-windows.txt. Default-branch pushes and matching version tags publish the Cargo.toml version; an existing release is updated using gh release upload --clobber. PR/non-default branches build only. Optional hcs_runtime_probe input attempts actual empty VM creation on the hosted runner; no hosted-runner success is claimed in advance.
+
+No CI guest image build/download/upload. The existing VHDX and its checksum are preserved; the download link lives in the release notes. Existing tags are not moved, actual build commit is recorded in release notes. Old tag reruns can overwrite newer same-version binaries; avoid them. Immutable releases cannot be overwritten, and asset replacement is not atomic.
+
+## References
+
+- https://learn.microsoft.com/en-us/virtualization/api/hcs/reference/apioverview
+- https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference
+- https://learn.microsoft.com/en-us/virtualization/api/hcn/hns_schema
+- https://learn.microsoft.com/en-us/windows-server/networking/technologies/hcn/hcn-scenarios
+- https://github.com/microsoft/hcsshim
+- https://code.visualstudio.com/docs/remote/ssh

@@ -83,7 +83,27 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $disk.VirtualMachine.Chipset.Uefi.BootThis.DeviceType -ne 'ScsiDrive') {
             throw "Invalid HCS disk probe schema"
           }
-          foreach ($file in @('src/host.ps1','scripts/enable-host.ps1','scripts/probe-hcs.ps1')) {
+          $serial = & $exe hcs-probe --schema-only --memory 512 --image 'C:\Guest Image\debian12.vhdx' --start --boot-timeout 90 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $serial.VirtualMachine.Chipset.Uefi.Console -ne 'ComPort1' -or $serial.VirtualMachine.Devices.ComPorts.'0'.NamedPipe -ne '\\.\pipe\OpenVMLite-Probe-schema') {
+            throw "Invalid HCS serial console schema"
+          }
+          $persistent = & $exe hcs-schema | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $persistent.vm.ShouldTerminateOnLastHandleClosed -or $persistent.vm.VirtualMachine.Devices.Scsi.'Primary disk'.Attachments.'1'.Type -ne 'Iso' -or $persistent.network.Type -ne 'Internal') {
+            throw "Invalid persistent VM or HCN schema"
+          }
+          $adapter = $persistent.vm.VirtualMachine.Devices.NetworkAdapters.PSObject.Properties | Select-Object -First 1
+          if (-not $adapter -or $adapter.Value.EndpointId -ne $adapter.Name -or $persistent.endpoint.HostComputeNetwork -eq $adapter.Name) {
+            throw "Invalid HCN endpoint linkage"
+          }
+          $offline = & $exe hcs-schema --console-only | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $offline.network -ne $null -or $offline.vm.VirtualMachine.Devices.NetworkAdapters -ne $null) {
+            throw "Console-only VM must not have networking"
+          }
+          foreach ($command in @('init','start','stop','down','console','shell','exec','mount','unmount','stats','code','forward')) {
+            & $exe $command --help | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "CLI help failed: $command" }
+          }
+          foreach ($file in @('src/host.ps1','scripts/enable-host.ps1','scripts/probe-hcs.ps1','scripts/smoke-hcs.ps1')) {
             $tokens = $null
             $errors = $null
             $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
@@ -108,7 +128,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist, staging | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/open-vm-lite.exe dist/open-vm-lite.exe
-          Copy-Item dist/open-vm-lite.exe, README.md, RELEASE-NOTES.md, scripts/enable-host.ps1, scripts/probe-hcs.ps1 staging/
+          Copy-Item dist/open-vm-lite.exe, README.md, RELEASE-NOTES.md, scripts/enable-host.ps1, scripts/probe-hcs.ps1, scripts/smoke-hcs.ps1 staging/
           $zip = "dist/open-vm-lite-v$env:VERSION-windows-x64-portable.zip"
           Compress-Archive -Path staging/* -DestinationPath $zip -CompressionLevel Optimal -Force
           Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {

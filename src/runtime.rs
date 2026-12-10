@@ -1,0 +1,150 @@
+//! Persistent HCS lifecycle orchestration. No application service/daemon.
+use crate::{hcs, host, State};
+use anyhow::{bail, Result};
+use serde_json::Value;
+use std::path::Path;
+
+pub fn identity(internet: bool) -> Result<(String, hcs::network::Network)> {
+    #[cfg(windows)]
+    {
+        Ok((
+            hcs::network::new_id()?,
+            hcs::network::new_network(internet)?,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = internet;
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn net_host(action: &str, s: &State) -> Result<String> {
+    host(
+        action,
+        &[
+            ("CS_NETWORK", &s.network.name),
+            ("CS_INTERNET", if s.network.internet { "1" } else { "0" }),
+        ],
+    )
+}
+pub fn start(home: &Path, s: &State, boot_timeout: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let p = hcs::status_persistent(&s.name)?;
+        if p["State"] == "Running" {
+            return Ok(());
+        }
+        host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
+        let existed = if s.console_only {
+            false
+        } else {
+            net_host("network_preflight", s)?;
+            hcs::network::exists(&s.network)?
+        };
+        let result = (|| {
+            if !s.console_only {
+                hcs::network::ensure(&s.network)?;
+                net_host("network_host", s)?;
+            }
+            let root = crate::normal_path(home)?;
+            hcs::start_persistent(
+                &s.name,
+                s.memory,
+                &root.join("linux.vhdx"),
+                &root.join("seed.iso"),
+                (!s.console_only).then_some(&s.network),
+                boot_timeout,
+            )
+        })();
+        if result.is_err() && !existed && !s.console_only {
+            // Do not remove a live network after a console-only error or failed VM cleanup.
+            if hcs::status_persistent(&s.name).is_ok_and(|p| p["State"] == "Stopped") {
+                if let Err(e) = net_host("network_cleanup", s) {
+                    eprintln!("NAT cleanup: {e}");
+                }
+                if let Err(e) = hcs::network::remove(&s.network) {
+                    eprintln!("Network cleanup: {e}; use down");
+                }
+            }
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (home, s, boot_timeout);
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn status(s: &State) -> Result<Value> {
+    #[cfg(windows)]
+    {
+        hcs::status_persistent(&s.name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn stop(s: &State, force: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        hcs::stop_persistent(&s.name, force)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (s, force);
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn console(s: &State, seconds: u32) -> Result<()> {
+    #[cfg(windows)]
+    {
+        hcs::console_persistent(&s.name, seconds)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (s, seconds);
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn remove_network(s: &State) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if status(s)?["State"] != "Stopped" {
+            bail!("Stop VM before removing its network")
+        }
+        if s.console_only {
+            return Ok(());
+        }
+        net_host("network_cleanup", s)?;
+        hcs::network::remove(&s.network)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        bail!("HCS runtime requires Windows")
+    }
+}
+
+pub fn password() -> Result<String> {
+    #[cfg(windows)]
+    {
+        hcs::rescue_password()
+    }
+    #[cfg(not(windows))]
+    {
+        bail!("HCS runtime requires Windows")
+    }
+}
+pub fn interactive(s: &State) -> Result<()> {
+    #[cfg(windows)]
+    {
+        hcs::interactive_persistent(&s.name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+        bail!("HCS runtime requires Windows")
+    }
+}

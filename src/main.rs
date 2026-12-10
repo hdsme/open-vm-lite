@@ -1,4 +1,5 @@
 mod hcs;
+mod runtime;
 mod seed;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -15,7 +16,7 @@ use std::{
 #[command(
     name = "open-vm-lite",
     version,
-    about = "Open VM Lite — standalone Linux coding sandbox (Hyper-V, no WSL or Docker)"
+    about = "Open VM Lite — standalone Linux coding sandbox (native HCS, no WSL or Docker)"
 )]
 struct Cli {
     #[arg(long, global = true, env = "OPEN_VM_LITE_HOME")]
@@ -38,6 +39,9 @@ enum Action {
         start: bool,
         #[arg(long)]
         schema_only: bool,
+        /// Observe COM1 boot output for up to N seconds (5–300; 0 disables).
+        #[arg(long, default_value_t = 0)]
+        boot_timeout: u32,
     },
     /// Import a prepared Debian cloud VHDX (original is never modified).
     Init {
@@ -48,9 +52,43 @@ enum Action {
         memory: u32,
         #[arg(long)]
         internet: bool,
+        /// Enable a random local serial login password (SSH password auth remains disabled).
+        #[arg(long)]
+        serial_login: bool,
+        /// Skip HCN entirely; use local serial Linux shell (implies --serial-login).
+        #[arg(long, conflicts_with = "internet")]
+        console_only: bool,
     },
-    Start,
-    Stop,
+    /// Print the complete HCS/HCN/NoCloud device schema without creating resources.
+    HcsSchema {
+        #[arg(long)]
+        console_only: bool,
+    },
+    /// Start persistent Debian VM; wait for SSH and cloud-init by default.
+    Start {
+        #[arg(long)]
+        no_wait: bool,
+        /// Show live COM1 boot logs for this many seconds (0 disables).
+        #[arg(long,default_value_t=0,value_parser=clap::value_parser!(u32).range(0..=300))]
+        boot_timeout: u32,
+    },
+    /// Stop the guest gracefully; --force may lose unsaved data.
+    Stop {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Stop and remove owned network/shares; preserve VHDX and SSH identity.
+    Down {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Read live COM1 logs or connect to a local interactive serial login.
+    Console {
+        #[arg(long, default_value_t=90,value_parser=clap::value_parser!(u32).range(5..=300))]
+        seconds: u32,
+        #[arg(long)]
+        interactive: bool,
+    },
     Stats,
     Shell,
     Exec {
@@ -81,6 +119,9 @@ enum Action {
 struct State {
     name: String,
     memory: u32,
+    network: hcs::network::Network,
+    #[serde(default)]
+    console_only: bool,
     mounts: Vec<Mount>,
 }
 #[derive(Serialize, Deserialize)]
@@ -88,12 +129,10 @@ struct Mount {
     target: String,
     share: String,
 }
-const GUEST: &str = "192.168.230.2";
-const HOST: &str = "192.168.230.1";
-const NAME: &str = "OpenVMLite";
+use hcs::network::{GUEST, HOST};
 fn host(action: &str, vars: &[(&str, &str)]) -> Result<String> {
     if !cfg!(windows) {
-        bail!("Hyper-V operations require Windows; this build is for CLI/unit testing only");
+        bail!("HCS operations require Windows; this build is for CLI/unit testing only");
     }
     let encoded = STANDARD.encode(
         include_str!("host.ps1")
@@ -104,7 +143,6 @@ fn host(action: &str, vars: &[(&str, &str)]) -> Result<String> {
     let out = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .env("CS_ACTION", action)
-        .env("CS_NAME", NAME)
         .envs(vars.iter().copied())
         .output()
         .context("launch Windows PowerShell")?;
@@ -113,10 +151,36 @@ fn host(action: &str, vars: &[(&str, &str)]) -> Result<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
+fn normal_path(path: &Path) -> Result<PathBuf> {
+    let full = fs::canonicalize(path)?;
+    let text = full.to_str().context("path is not Unicode")?;
+    if text.starts_with(r"\\?\UNC\") || text.starts_with(r"\\") && !text.starts_with(r"\\?\") {
+        bail!("Use a local Windows drive path");
+    }
+    Ok(PathBuf::from(text.trim_start_matches(r"\\?\")))
+}
 fn state(home: &Path) -> Result<State> {
-    Ok(serde_json::from_slice(
+    let s: State = serde_json::from_slice(
         &fs::read(home.join("state.json")).context("run open-vm-lite init first")?,
-    )?)
+    )
+    .context("Invalid or legacy state; initialize a separate HCS home")?;
+    if !s
+        .name
+        .strip_prefix("OpenVMLite-")
+        .is_some_and(hcs::network::valid_guid)
+        || !s.network.valid()
+        || !(256..=2048).contains(&s.memory)
+        || s.mounts.iter().any(|m| {
+            validate_target(&m.target).is_err()
+                || !m
+                    .share
+                    .strip_prefix(&format!("{}-", s.network.name))
+                    .is_some_and(|x| x.parse::<u32>().is_ok())
+        })
+    {
+        bail!("Invalid HCS state");
+    }
+    Ok(s)
 }
 fn save(home: &Path, s: &State) -> Result<()> {
     // Preserve a readable prior state if writing the temporary file fails.
@@ -137,11 +201,12 @@ fn quote(s: &str) -> String {
 }
 fn ssh(home: &Path) -> Command {
     let mut c = Command::new("ssh");
-    c.arg("-i")
+    c.args(["-F", "NUL"])
+        .arg("-i")
         .arg(home.join("id_ed25519"))
         .arg("-o")
         .arg(format!(
-            "UserKnownHostsFile={}",
+            "UserKnownHostsFile=\"{}\"",
             home.join("known_hosts").display()
         ))
         .args([
@@ -155,6 +220,8 @@ fn ssh(home: &Path) -> Command {
             "ConnectTimeout=5",
             "-o",
             "ForwardAgent=no",
+            "-o",
+            "GlobalKnownHostsFile=NUL",
         ]);
     c
 }
@@ -162,13 +229,21 @@ fn remote(home: &Path, command: &str) -> Result<()> {
     checked(ssh(home).arg(format!("developer@{GUEST}")).arg(command))
 }
 fn ready(home: &Path) -> Result<()> {
-    host("start", &[])?;
+    let s = state(home)?;
+    if s.console_only {
+        bail!("This operation needs networking; use shell or console --interactive for console-only VM")
+    }
+    runtime::start(home, &s, 0)?;
+    wait_ready(home)
+}
+fn wait_ready(home: &Path) -> Result<()> {
+    eprintln!("Waiting for authenticated SSH and cloud-init...");
     // Initial provisioning may install staged Debian packages on slow hosts.
     let until = Instant::now() + Duration::from_secs(720);
     loop {
         if ssh(home)
             .arg(format!("developer@{GUEST}"))
-            .arg("test -f /var/lib/cloud/instance/boot-finished")
+            .arg("test -f /var/lib/cloud/instance/boot-finished && test -d /workspace && command -v git >/dev/null && test -x /sbin/mount.cifs")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
@@ -177,7 +252,7 @@ fn ready(home: &Path) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= until {
-            bail!("SSH/cloud-init not ready; check VM console and pinned host key");
+            bail!("SSH/cloud-init not ready; VM remains available. Check open-vm-lite console and stats");
         }
         std::thread::sleep(Duration::from_secs(2));
     }
@@ -203,7 +278,14 @@ fn pubkey(path: &Path) -> Result<String> {
     }
     Ok(format!("{ty} {key}"))
 }
-fn init(home: &Path, image: &Path, memory: u32, internet: bool) -> Result<()> {
+fn init(
+    home: &Path,
+    image: &Path,
+    memory: u32,
+    internet: bool,
+    serial_login: bool,
+    console_only: bool,
+) -> Result<()> {
     if !cfg!(windows) {
         bail!("init requires Windows");
     }
@@ -225,16 +307,28 @@ fn init(home: &Path, image: &Path, memory: u32, internet: bool) -> Result<()> {
         bail!("Debian VHDX not found: {}", image.display());
     }
     // Fail before generating keys, touching state or copying the guest disk.
-    host(
-        "preflight",
-        &[
-            ("CS_MEMORY", &memory.to_string()),
-            ("CS_INTERNET", if internet { "1" } else { "0" }),
-        ],
-    )?;
+    host("hcs_preflight", &[("CS_MEMORY", &memory.to_string())])?;
+    hcs::check()?;
+    let (name, network) = runtime::identity(internet)?;
+    let s = State {
+        name,
+        memory,
+        network,
+        console_only,
+        mounts: vec![],
+    };
+    if !console_only {
+        runtime::net_host("network_preflight", &s)?;
+    } else {
+        host("ssh_preflight", &[])?;
+    }
+    let password = if serial_login || console_only {
+        Some(runtime::password()?)
+    } else {
+        None
+    };
     fs::create_dir_all(home)?;
-    let home = fs::canonicalize(home)?;
-    let home = PathBuf::from(home.to_string_lossy().trim_start_matches(r"\\?\"));
+    let home = normal_path(home)?;
     // Restrict access to the current account and SYSTEM before generating keys.
     let who = Command::new("whoami.exe").output()?;
     if !who.status.success() {
@@ -253,7 +347,11 @@ fn init(home: &Path, image: &Path, memory: u32, internet: bool) -> Result<()> {
     let server = pubkey(&home.join("host_ed25519.pub"))?;
     fs::write(home.join("known_hosts"), format!("{GUEST} {server}\n"))?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
-    let user_data = format!("#cloud-config\nusers:\n  - name: developer\n    shell: /bin/bash\n    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n    lock_passwd: true\n    ssh_authorized_keys: ['{client}']\nssh_pwauth: false\ndisable_root: true\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{}\n  ed25519_public: '{server}'\nwrite_files:\n  - path: /etc/ssh/sshd_config.d/00-sandbox.conf\n    content: |\n      PasswordAuthentication no\n      PermitRootLogin no\n      AllowAgentForwarding no\n      X11Forwarding no\nruncmd:\n  - [mkdir, -p, /workspace]\n  - [chown, 'developer:developer', /workspace]\n  - [systemctl, restart, ssh]\n", private.lines().map(|l| format!("    {l}\n")).collect::<String>());
+    let mut user_data = format!("#cloud-config\nusers:\n  - name: developer\n    shell: /bin/bash\n    uid: 1000\n    sudo: ['ALL=(ALL) NOPASSWD:ALL']\n    lock_passwd: true\n    ssh_authorized_keys: ['{client}']\nssh_pwauth: false\ndisable_root: true\nssh_deletekeys: true\nssh_keys:\n  ed25519_private: |\n{}\n  ed25519_public: '{server}'\nwrite_files:\n  - path: /etc/ssh/sshd_config.d/00-sandbox.conf\n    content: |\n      PasswordAuthentication no\n      PermitRootLogin no\n      AllowAgentForwarding no\n      X11Forwarding no\nruncmd:\n  - [mkdir, -p, /workspace]\n  - [chown, 'developer:developer', /workspace]\n  - [systemctl, restart, ssh]\n", private.lines().map(|l| format!("    {l}\n")).collect::<String>());
+    if let Some(ref password) = password {
+        user_data = user_data.replace("lock_passwd: true", "lock_passwd: false");
+        user_data.push_str(&format!("chpasswd:\n  expire: false\n  users:\n    - name: developer\n      password: '{password}'\n      type: text\n"));
+    }
     let net = format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{GUEST}/24']\n{}", if internet { "    routes:\n      - to: default\n        via: 192.168.230.1\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n" } else { "" });
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
@@ -262,31 +360,21 @@ fn init(home: &Path, image: &Path, memory: u32, internet: bool) -> Result<()> {
         &seedfile,
         seed::build(
             &user_data,
-            "instance-id: codesandbox-01\nlocal-hostname: codesandbox\n",
-            &net,
+            &format!("instance-id: {}\nlocal-hostname: open-vm-lite\n", s.name),
+            if console_only {
+                "version: 2\nethernets: {}\n"
+            } else {
+                &net
+            },
         )?,
     )?;
     fs::remove_file(home.join("host_ed25519"))?;
-    save(
-        &home,
-        &State {
-            name: NAME.into(),
-            memory,
-            mounts: vec![],
-        },
-    )?;
-    host(
-        "create",
-        &[
-            ("CS_MEMORY", &memory.to_string()),
-            ("CS_DISK", disk.to_str().context("disk path")?),
-            ("CS_ROOT", home.to_str().context("home path")?),
-            ("CS_SEED", seedfile.to_str().context("seed path")?),
-            ("CS_MAC", "00155D7A2302"),
-            ("CS_INTERNET", if internet { "1" } else { "0" }),
-        ],
-    )?;
-    println!("Created VM. Run open-vm-lite start, then open-vm-lite shell.");
+    save(&home, &s)?;
+    println!("Initialized HCS sandbox. Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.");
+    if let Some(password) = password {
+        println!("Local serial login: developer / {password}");
+        eprintln!("Save this credential securely. It is present in the ACL-restricted seed ISO and guest cloud-init data; SSH password auth stays disabled.");
+    }
     Ok(())
 }
 fn validate_target(target: &str) -> Result<()> {
@@ -311,17 +399,24 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
         bail!("invalid SMB account");
     }
     let mut s = state(home)?;
+    if s.console_only {
+        bail!("Mount requires HCN networking")
+    }
     if s.mounts.iter().any(|m| m.target == target) {
         bail!("target already mounted");
     }
-    let source = fs::canonicalize(source)?;
-    let source = PathBuf::from(source.to_string_lossy().trim_start_matches(r"\\?\"));
+    let source = normal_path(&source)?;
+    let root = normal_path(home)?;
+    if source.starts_with(&root) || root.starts_with(&source) {
+        bail!("Refusing to share the sandbox state or a parent containing its credentials");
+    }
     if !source.is_dir() || source.parent().is_none() {
         bail!("mount an explicit directory, not a drive root");
     }
     ready(home)?;
     let share = format!(
-        "{NAME}-{}",
+        "{}-{}",
+        s.network.name,
         s.mounts
             .iter()
             .filter_map(|m| m.share.rsplit('-').next()?.parse::<u32>().ok())
@@ -332,6 +427,7 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
     host(
         "share",
         &[
+            ("CS_NETWORK", &s.network.name),
             ("CS_SHARE", &share),
             ("CS_ACCOUNT", &account),
             ("CS_SOURCE", source.to_str().context("source path")?),
@@ -364,7 +460,10 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
             .arg(command),
     );
     if let Err(e) = result {
-        let _ = host("unshare", &[("CS_SHARE", &share)]);
+        let _ = host(
+            "unshare",
+            &[("CS_NETWORK", &s.network.name), ("CS_SHARE", &share)],
+        );
         return Err(e);
     }
     s.mounts.push(Mount { target, share });
@@ -387,21 +486,30 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = cli
         .home
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("OpenVMLite")))
-        .unwrap_or_else(|| PathBuf::from(".open-vm-lite"));
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("OpenVMLite-HCS"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".open-vm-lite-hcs"));
     match cli.command {
         Action::Doctor => println!("{}", host("doctor", &[])?),
+        Action::HcsSchema { console_only } => println!(
+            "{}",
+            serde_json::to_string_pretty(&hcs::schema_example(console_only)?)?
+        ),
         Action::HcsCheck => println!("{}", serde_json::to_string_pretty(&hcs::check()?)?),
         Action::HcsProbe {
             memory,
             image,
             start,
             schema_only,
-        } => hcs::probe(memory, image.as_deref(), start, schema_only)?,
+            boot_timeout,
+        } => hcs::probe(memory, image.as_deref(), start, schema_only, boot_timeout)?,
         Action::Init {
             image,
             memory,
             internet,
+            serial_login,
+            console_only,
         } => {
             let image = match image {
                 Some(path) => path,
@@ -410,26 +518,63 @@ fn main() -> Result<()> {
                     .context("missing executable directory")?
                     .join("debian12.vhdx"),
             };
-            init(&home, &image, memory, internet)?;
+            init(&home, &image, memory, internet, serial_login, console_only)?;
         }
-        Action::Start => {
-            state(&home)?;
-            ready(&home)?;
-            println!("Ready. CIFS mounts are session-only; reattach after reboot if needed.");
+        Action::Start {
+            no_wait,
+            boot_timeout,
+        } => {
+            let s = state(&home)?;
+            runtime::start(&home, &s, boot_timeout)?;
+            if !no_wait && !s.console_only {
+                wait_ready(&home)?;
+            }
+            println!("HCS VM started. Use open-vm-lite shell for interactive Linux.");
         }
-        Action::Stop => {
-            state(&home)?;
-            println!("{}", host("stop", &[])?);
+        Action::Stop { force } | Action::Down { force } => {
+            let down = matches!(cli.command, Action::Down { .. });
+            let mut s = state(&home)?;
+            runtime::stop(&s, force)?;
+            // Remove session-only shares after stopping; retain failed records for retry.
+            while let Some(m) = s.mounts.last() {
+                host(
+                    "unshare",
+                    &[("CS_NETWORK", &s.network.name), ("CS_SHARE", &m.share)],
+                )?;
+                s.mounts.pop();
+                save(&home, &s)?;
+            }
+            if down {
+                runtime::remove_network(&s)?;
+            }
+            println!("VM stopped; persistent VHDX retained.");
         }
         Action::Stats => {
-            state(&home)?;
-            println!("{}", host("status", &[])?);
+            let s = state(&home)?;
+            println!("{}", serde_json::to_string_pretty(&runtime::status(&s)?)?);
+        }
+        Action::Console {
+            seconds,
+            interactive,
+        } => {
+            let s = state(&home)?;
+            if interactive {
+                runtime::interactive(&s)?;
+            } else {
+                runtime::console(&s, seconds)?;
+            }
         }
         Action::Shell => {
+            let s = state(&home)?;
+            if s.console_only {
+                runtime::start(&home, &s, 0)?;
+                runtime::interactive(&s)?;
+                return Ok(());
+            }
             ready(&home)?;
             checked(
                 ssh(&home)
-                    .arg("-t")
+                    .arg("-tt")
                     .arg(format!("developer@{GUEST}"))
                     .arg("cd /workspace && exec bash -l"),
             )?;
@@ -469,16 +614,23 @@ fn main() -> Result<()> {
                 .iter()
                 .position(|m| m.target == target)
                 .context("unknown mount")?;
-            ready(&home)?;
-            remote(
-                &home,
-                &format!(
-                    "if mountpoint -q -- {}; then sudo umount -- {}; fi",
-                    quote(&target),
-                    quote(&target)
-                ),
+            if runtime::status(&s)?["State"] == "Running" {
+                remote(
+                    &home,
+                    &format!(
+                        "if mountpoint -q -- {}; then sudo umount -- {}; fi",
+                        quote(&target),
+                        quote(&target)
+                    ),
+                )?;
+            }
+            host(
+                "unshare",
+                &[
+                    ("CS_NETWORK", &s.network.name),
+                    ("CS_SHARE", &s.mounts[i].share),
+                ],
             )?;
-            host("unshare", &[("CS_SHARE", &s.mounts[i].share)])?;
             s.mounts.remove(i);
             save(&home, &s)?;
         }

@@ -15,6 +15,7 @@ type Hr = i32;
 type Callback = Option<unsafe extern "system" fn(Handle, *mut c_void)>;
 type CreateOp = unsafe extern "system" fn(*mut c_void, Callback) -> Handle;
 type Close = unsafe extern "system" fn(Handle);
+type Open = unsafe extern "system" fn(*const u16, u32, *mut Handle) -> Hr;
 type Create =
     unsafe extern "system" fn(*const u16, *const u16, Handle, *const c_void, *mut Handle) -> Hr;
 type Wait = unsafe extern "system" fn(Handle, u32, *mut *mut u16) -> Hr;
@@ -45,6 +46,8 @@ struct Api {
     close_op: Close,
     create: Create,
     close_system: Close,
+    open_system: Open,
+    shutdown: Action,
     wait: Wait,
     start: Action,
     properties: Action,
@@ -77,6 +80,8 @@ impl Api {
             close_op: symbol!("HcsCloseOperation", Close),
             create: symbol!("HcsCreateComputeSystem", Create),
             close_system: symbol!("HcsCloseComputeSystem", Close),
+            open_system: symbol!("HcsOpenComputeSystem", Open),
+            shutdown: symbol!("HcsShutDownComputeSystem", Action),
             wait: symbol!("HcsWaitForOperationResult", Wait),
             start: symbol!("HcsStartComputeSystem", Action),
             properties: symbol!("HcsGetComputeSystemProperties", Action),
@@ -166,11 +171,12 @@ impl Drop for Guard<'_> {
 }
 pub fn check() -> Result<Value> {
     let _api = Api::load()?;
+    let hcn = super::network::check();
     Ok(
-        json!({"computecore_loaded":true,"required_exports_present":true,"vm_disk_acl_exports_present":true,"runtime_tested":false}),
+        json!({"computecore_loaded":true,"required_exports_present":true,"vm_disk_acl_exports_present":true,"hcn_exports_present":hcn.is_ok(),"hcn_error":hcn.err().map(|e|e.to_string()),"runtime_tested":false}),
     )
 }
-pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
+pub fn probe(memory: u32, image: Option<&Path>, start: bool, boot_timeout: u32) -> Result<()> {
     let api = Api::load()?;
     let id = format!(
         "OpenVMLite-Probe-{}-{}",
@@ -195,7 +201,11 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
     };
     let mut granted = false;
     let result = (|| -> Result<Value> {
-        let config = super::schema(memory, disk.as_deref())?;
+        let mut config = super::schema(memory, disk.as_deref())?;
+        let pipe = format!(r"\\.\pipe\{id}-COM1");
+        if boot_timeout != 0 {
+            super::console::configure(&mut config, &pipe);
+        }
         let config = wide(&serde_json::to_string(&config)?);
         let name = wide(&id);
         let op = api.operation()?;
@@ -224,9 +234,14 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
         }
         let mut started = false;
         let mut properties = Value::Null;
+        let mut serial = Value::Null;
         if start {
             api.call(&system, "HcsStartComputeSystem", api.start, None)?;
             started = true;
+            if boot_timeout != 0 {
+                eprintln!("Observing guest COM1 for up to {boot_timeout} seconds...");
+                serial = super::serial::capture(&pipe, boot_timeout);
+            }
             let query = api.call(
                 &system,
                 "HcsGetComputeSystemProperties",
@@ -239,7 +254,7 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
         }
         Ok(
             json!({"probe_id":id,"created":true,"started":started,"disk_access_granted":granted,
-            "guest_boot_verified":false,"properties":properties,"memory_mb":memory,
+            "guest_boot_verified":serial["guest_boot_verified"].as_bool().unwrap_or(false),"serial":serial,"properties":properties,"memory_mb":memory,
             "image_attached":disk.is_some(),"cleanup":"last handle closed"}),
         )
     })();
@@ -256,4 +271,160 @@ pub fn probe(memory: u32, image: Option<&Path>, start: bool) -> Result<()> {
     }
     println!("{}", serde_json::to_string_pretty(&result?)?);
     Ok(())
+}
+
+impl Api {
+    fn open_owned(&self, id: &str) -> Result<Option<(Guard<'_>, Value)>> {
+        let mut system = Guard {
+            handle: ptr::null_mut(),
+            close: &self.close_system,
+        };
+        let hr = unsafe { (self.open_system)(wide(id).as_ptr(), 0x1000_0000, &mut system.handle) };
+        if hr as u32 == 0x8037010E {
+            return Ok(None);
+        }
+        if hr < 0 {
+            bail!("HcsOpenComputeSystem: HRESULT 0x{:08X}", hr as u32);
+        }
+        if system.handle.is_null() {
+            bail!("HCS returned null VM handle");
+        }
+        let props = self.call(
+            &system,
+            "HcsGetComputeSystemProperties",
+            self.properties,
+            Some(r#"{"PropertyTypes":[]}"#),
+        )?;
+        if props["Owner"] != format!("OpenVMLite:{id}") || props["Id"].as_str() != Some(id) {
+            bail!("Compute system ownership mismatch");
+        }
+        Ok(Some((system, props)))
+    }
+}
+pub fn status_persistent(id: &str) -> Result<Value> {
+    let api = Api::load()?;
+    let opened = api.open_owned(id)?;
+    Ok(match opened {
+        Some((h, p)) if p["State"] == "Running" => api.call(
+            &h,
+            "HcsGetComputeSystemProperties",
+            api.properties,
+            Some(r#"{"PropertyTypes":["Memory"]}"#),
+        )?,
+        Some((_h, p)) => p,
+        None => json!({"Id":id,"State":"Stopped"}),
+    })
+}
+pub fn start_persistent(
+    id: &str,
+    memory: u32,
+    disk: &Path,
+    seed: &Path,
+    network: Option<&super::network::Network>,
+    boot_timeout: u32,
+) -> Result<()> {
+    let api = Api::load()?;
+    if let Some((_h, p)) = api.open_owned(id)? {
+        if p["State"] == "Running" {
+            return Ok(());
+        }
+        bail!(
+            "Existing compute system is in state {}; use stop --force to release a failed VM",
+            p["State"]
+        );
+    }
+    let doc = super::persistent_schema(memory, disk, seed, id, network)?;
+    let op = api.operation()?;
+    let mut system = Guard {
+        handle: ptr::null_mut(),
+        close: &api.close_system,
+    };
+    let hr = unsafe {
+        (api.create)(
+            wide(id).as_ptr(),
+            wide(&doc.to_string()).as_ptr(),
+            op.handle,
+            ptr::null(),
+            &mut system.handle,
+        )
+    };
+    let result = (|| -> Result<()> {
+        api.complete(&op, "HcsCreateComputeSystem", hr)?;
+        if system.handle.is_null() {
+            bail!("HCS returned null VM handle");
+        }
+        for p in [disk, seed] {
+            vm_access(api.grant_vm_access, "HcsGrantVmAccess", id, p)?;
+        }
+        api.call(&system, "HcsStartComputeSystem", api.start, None)?;
+        Ok(())
+    })();
+    if let Err(e) = result {
+        if !system.handle.is_null() {
+            if let Err(clean) = api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)
+            {
+                eprintln!("Failed VM cleanup: {clean}; use stop --force");
+            }
+        }
+        return Err(e);
+    }
+    drop(system); // ShouldTerminateOnLastHandleClosed=false, no user-space keeper.
+    if boot_timeout > 0 {
+        console_persistent(id, boot_timeout)?;
+    }
+    Ok(())
+}
+pub fn stop_persistent(id: &str, force: bool) -> Result<()> {
+    let api = Api::load()?;
+    let Some((system, p)) = api.open_owned(id)? else {
+        return Ok(());
+    };
+    if p["State"] == "Stopped" {
+        return Ok(());
+    }
+    if force {
+        api.call(&system, "HcsTerminateComputeSystem", api.terminate, None)?;
+    } else {
+        api.call(&system,"HcsShutDownComputeSystem",api.shutdown,None)
+            .context("Graceful shutdown failed; try Linux sudo poweroff, or stop --force (risk of data loss)")?;
+    }
+    Ok(())
+}
+pub fn console_persistent(id: &str, seconds: u32) -> Result<()> {
+    let p = status_persistent(id)?;
+    if p["State"] != "Running" {
+        bail!("VM is not Running; use start --no-wait");
+    }
+    let pipe = format!(r"\\.\pipe\{id}-COM1");
+    let v = super::serial::capture_live(&pipe, seconds);
+    eprintln!(
+        "\nSerial evidence: kernel={}, userspace={}, panic={}, bytes={}",
+        v["linux_kernel_seen"], v["userspace_seen"], v["kernel_panic_seen"], v["bytes_read"]
+    );
+    if !v["connected"].as_bool().unwrap_or(false) {
+        bail!("Could not connect to serial console: {}", v["error"]);
+    }
+    Ok(())
+}
+
+// Use Windows system RNG; no password argument, no insecure fixed default.
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(algorithm: Handle, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+pub fn rescue_password() -> Result<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut random = [0u8; 24];
+    let status =
+        unsafe { BCryptGenRandom(ptr::null_mut(), random.as_mut_ptr(), random.len() as u32, 2) };
+    if status < 0 {
+        bail!("BCryptGenRandom failed: 0x{:08X}", status as u32);
+    }
+    Ok(URL_SAFE_NO_PAD.encode(random))
+}
+pub fn interactive_persistent(id: &str) -> Result<()> {
+    if status_persistent(id)?["State"] != "Running" {
+        bail!("VM not running")
+    }
+    super::serial::interactive(&format!(r"\\.\pipe\{id}-COM1"))
 }

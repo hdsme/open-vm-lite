@@ -3,14 +3,19 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
+mod console;
 #[cfg(any(windows, test))]
 mod disk_acl;
 #[cfg(windows)]
 mod native;
+pub mod network;
+#[cfg(windows)]
+mod serial;
+use console::configure as configure_console_schema;
 
 pub fn schema(memory: u32, image: Option<&Path>) -> Result<Value> {
-    if !(256..=1024).contains(&memory) {
-        bail!("HCS probe memory must be 256–1024 MiB");
+    if !(256..=2048).contains(&memory) {
+        bail!("HCS memory must be 256–2048 MiB");
     }
     let mut vm = json!({
         "SchemaVersion": {"Major": 2, "Minor": 1},
@@ -44,19 +49,74 @@ pub fn schema(memory: u32, image: Option<&Path>) -> Result<Value> {
     Ok(vm)
 }
 
-pub fn probe(memory: u32, image: Option<&Path>, start: bool, schema_only: bool) -> Result<()> {
+pub fn persistent_schema(
+    memory: u32,
+    disk: &Path,
+    seed: &Path,
+    id: &str,
+    network: Option<&network::Network>,
+) -> Result<Value> {
+    let mut v = schema(memory, Some(disk))?;
+    v["Owner"] = format!("OpenVMLite:{id}").into();
+    v["ShouldTerminateOnLastHandleClosed"] = false.into();
+    v["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["1"] = json!({"Type":"Iso","Path":seed.to_str().ok_or_else(||anyhow::anyhow!("seed path is not Unicode"))?,"ReadOnly":true});
+    if let Some(network) = network {
+        v["VirtualMachine"]["Devices"]["NetworkAdapters"][&network.endpoint_id] =
+            json!({"EndpointId":network.endpoint_id,"MacAddress":network::MAC});
+    }
+    v["VirtualMachine"]["ComputeTopology"]["Processor"]["Limit"] = 70000.into();
+    v["VirtualMachine"]["ComputeTopology"]["Processor"]["Weight"] = 50.into();
+    v["VirtualMachine"]["ComputeTopology"]["Processor"]["ExposeVirtualizationExtensions"] =
+        false.into();
+    console::configure(&mut v, &format!(r"\\.\pipe\{id}-COM1"));
+    Ok(v)
+}
+
+#[cfg(windows)]
+pub use native::{
+    console_persistent, interactive_persistent, rescue_password, start_persistent,
+    status_persistent, stop_persistent,
+};
+
+pub fn schema_example(console_only: bool) -> Result<Value> {
+    let n = network::Network {
+        network_id: "11111111-1111-4111-8111-111111111111".into(),
+        endpoint_id: "22222222-2222-4222-8222-222222222222".into(),
+        name: "OpenVMLite-example".into(),
+        internet: false,
+    };
+    Ok(
+        json!({"vm":persistent_schema(512,Path::new("linux.vhdx"),Path::new("seed.iso"),"OpenVMLite-example",(!console_only).then_some(&n))?,
+        "network":(!console_only).then(||n.settings()),"endpoint":(!console_only).then(||n.endpoint())}),
+    )
+}
+
+pub fn probe(
+    memory: u32,
+    image: Option<&Path>,
+    start: bool,
+    schema_only: bool,
+    boot_timeout: u32,
+) -> Result<()> {
     let config = schema(memory, image)?;
+    if boot_timeout != 0 && (!(5..=300).contains(&boot_timeout) || !start || image.is_none()) {
+        bail!("--boot-timeout must be 5–300 seconds and requires --start and --image");
+    }
     if start && image.is_none() {
         bail!("--start requires --image");
     }
     if schema_only {
+        let mut config = config;
+        if boot_timeout != 0 {
+            configure_console_schema(&mut config, r"\\.\pipe\OpenVMLite-Probe-schema");
+        }
         println!("{}", serde_json::to_string_pretty(&config)?);
         return Ok(());
     }
     #[cfg(windows)]
     {
         crate::host("hcs_preflight", &[("CS_MEMORY", &memory.to_string())])?;
-        native::probe(memory, image, start)
+        native::probe(memory, image, start, boot_timeout)
     }
     #[cfg(not(windows))]
     {
@@ -110,10 +170,40 @@ mod tests {
             .is_none());
     }
     #[test]
+    fn persistent_schema_has_iso_nic_and_no_handle_termination() {
+        let v = schema_example(false).unwrap();
+        assert_eq!(v["vm"]["ShouldTerminateOnLastHandleClosed"], false);
+        assert_eq!(
+            v["vm"]["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["1"]
+                ["Type"],
+            "Iso"
+        );
+        assert_eq!(
+            v["vm"]["VirtualMachine"]["Devices"]["NetworkAdapters"]
+                ["22222222-2222-4222-8222-222222222222"]["EndpointId"],
+            "22222222-2222-4222-8222-222222222222"
+        );
+    }
+    #[test]
+    fn console_only_has_seed_and_no_nic() {
+        let v = schema_example(true).unwrap();
+        assert!(v["network"].is_null());
+        assert!(v["vm"]["VirtualMachine"]["Devices"]
+            .get("NetworkAdapters")
+            .is_none());
+        assert_eq!(
+            v["vm"]["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["1"]
+                ["Type"],
+            "Iso"
+        );
+    }
+    #[test]
     fn invalid_probe_inputs() {
         assert!(schema(128, None).is_err());
-        assert!(schema(2048, None).is_err());
+        assert!(schema(2049, None).is_err());
         assert!(schema(256, Some(Path::new("x.iso"))).is_err());
-        assert!(probe(256, None, true, true).is_err());
+        assert!(probe(256, None, true, true, 0).is_err());
+        assert!(probe(256, Some(Path::new("x.vhdx")), false, true, 30).is_err());
+        assert!(probe(256, Some(Path::new("x.vhdx")), true, true, 301).is_err());
     }
 }
