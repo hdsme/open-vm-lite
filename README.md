@@ -2,7 +2,7 @@
 
 A portable Rust CLI for a persistent Debian Linux coding sandbox on Windows x64. Uses native Host Compute System (HCS) and Host Compute Network (HCN) APIs, not Hyper-V PowerShell management, WSL, Docker, QEMU or a custom VMM. No application daemon or GUI is needed. The executable dynamically loads system ComputeCore.dll and ComputeNetwork.dll. PowerShell is used only for host diagnostics, network IP/NAT and SMB/firewall configuration.
 
-**Experimental pre-release.** Empty HCS VM creation and VHDX-attached start (512 MiB, 1 vCPU) succeeded on Windows 10 Pro 19045 with VirtualMachinePlatform enabled and Hyper-V management disabled. Persistent VM lifecycle, HCN networking, console login, Debian userspace boot, cloud-init, SSH, SMB and VS Code need actual Windows runtime verification. Windows 10 LTSC 2019 (17763) remains a compatibility target, not a certified platform. Do not use for adversarial workloads.
+**Experimental pre-release.** Windows 10 Pro 19045 runtime testing confirmed clean init, persistent VM start, Debian userspace boot, HCN networking, serial login, automatic offline packages, valid cloud-init, SSH shell and remote exec (512 MiB, 1 vCPU) with VirtualMachinePlatform enabled and Hyper-V management disabled. Stop/restart persistence, SMB, NAT and VS Code UI still require end-to-end runtime verification. Windows 10 LTSC 2019 (17763) remains a compatibility target, not a certified platform. Do not use for adversarial workloads.
 
 ## Requirements
 
@@ -38,10 +38,10 @@ The first console mode streams COM1 logs. The interactive mode connects a duplex
 
 If HCN networking fails, test in an independent home with no NIC, no HCN network, and a random local console password:
 
-    $home = "$env:LOCALAPPDATA\OpenVMLite-Console"
-    .\open-vm-lite.exe --home $home init --console-only --memory 512
-    .\open-vm-lite.exe --home $home shell
-    .\open-vm-lite.exe --home $home stop
+    $vmHome = "$env:LOCALAPPDATA\OpenVMLite-Console"
+    .\open-vm-lite.exe --home $vmHome init --console-only --memory 512
+    .\open-vm-lite.exe --home $vmHome shell
+    .\open-vm-lite.exe --home $vmHome stop
 
 In console-only mode shell starts the VM and attaches the serial terminal, with no SSH readiness wait. Login may appear only after Debian boots and cloud-init provisions the account. No exec, mount, forward or VS Code SSH in console-only mode. Serial terminal is a diagnostic/rescue path; SSH is preferred for full terminal applications, resizing and interactive development.
 
@@ -72,7 +72,17 @@ Use --readonly to request a read-only share/mount. CIFS prompts for the account 
 
 ## VS Code Remote SSH
 
-Run open-vm-lite code, set VS Code Remote SSH setting remote.SSH.configFile to the printed dedicated SSH config, connect to open-vm-lite and open /workspace. The command does not modify global VS Code settings. Remote SSH may need a server download through the host or guest. Use a client version compatible with the Windows host.
+Use Microsoft's existing Remote - SSH extension (ms-vscode-remote.remote-ssh); no Open VM Lite extension is required.
+
+    .\open-vm-lite.exe code
+    .\open-vm-lite.exe code --status
+    .\open-vm-lite.exe code --open
+    .\open-vm-lite.exe code --alias debian-dev
+    .\open-vm-lite.exe code --alias debian-dev --unregister
+
+Use the same --home for all commands as init. code registers the alias in %USERPROFILE%\.ssh\config without starting/stopping the VM. It adds an owned, delimited host block, refuses an existing exact Host alias or an alias owned by another sandbox, preserves unrelated config contents and existing Windows ACLs, and updates idempotently. --status is read-only, --unregister removes only that sandbox's selected managed block. Use --config with an absolute path if Remote SSH uses a custom SSH config (including a prior dedicated ssh_config). Included config files are not rewritten or recursively checked for duplicate aliases; an Include warning is emitted. Check ssh -G <alias> if using complex Include/Match/wildcard rules. Do not edit the SSH config concurrently.
+
+Start the VM separately in elevated PowerShell if stopped. Then run code or code --open under the same normal Windows account as VS Code, not an elevated editor. --open checks that the VS Code CLI (code.cmd in PATH) and Microsoft's extension are installed, then requests a new remote /workspace window. It does not install software or modify VS Code settings. Remote Explorer > SSH lists the alias; refresh if needed. If you previously set remote.SSH.configFile to a dedicated sandbox file, reset that setting to the default, or use --config with that file (remove any old unmanaged conflicting Host alias yourself). In offline guests set remote.SSH.localServerDownload to always; the Windows host must be able to download VS Code Server. Use a VS Code version compatible with the host; Microsoft requires at least 1 GB guest RAM for Remote SSH (2 GB recommended). VM lifecycle remains in the Rust CLI. Only one networked sandbox can run at a time with the current fixed subnet.
 
 ## Diagnostics and tests
 

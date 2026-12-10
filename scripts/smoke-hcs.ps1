@@ -40,7 +40,20 @@ try {
     Invoke-VM start
     Invoke-VM exec grep -Fxq persistent /workspace/.ovml-smoke
     Invoke-VM exec rm -f /workspace/.ovml-smoke
-    Invoke-VM code
+    # Test registration against a disposable config, never change the user's SSH config.
+    $testConfig = Join-Path $HomePath 'smoke-ssh-config'
+    $originalConfig = "Host unrelated`r`n    User git`r`n"
+    [IO.File]::WriteAllText($testConfig, $originalConfig)
+    Invoke-VM code --config $testConfig --alias ovml-smoke
+    $registered = Get-Content -LiteralPath $testConfig -Raw
+    Invoke-VM code --config $testConfig --alias ovml-smoke
+    if ((Get-Content -LiteralPath $testConfig -Raw) -cne $registered) { throw 'SSH config registration is not idempotent' }
+    $registration = Invoke-VM code --config $testConfig --alias ovml-smoke --status | ConvertFrom-Json
+    if (-not $registration.registered -or -not $registration.matches_expected) { throw 'SSH registration mismatch' }
+    & ssh.exe -F $testConfig -o ConnectTimeout=5 ovml-smoke uname -a
+    if ($LASTEXITCODE -ne 0) { throw 'SSH alias authentication failed' }
+    Invoke-VM code --config $testConfig --alias ovml-smoke --unregister
+    if ((Get-Content -LiteralPath $testConfig -Raw) -cne $originalConfig) { throw 'Unregister changed unrelated SSH config' }
     Invoke-VM down
     Invoke-VM stats
     Write-Host 'PASS: clean init, cloud-init schema, package audit, authenticated SSH, guest tools, restart persistence, SSH config and network teardown.'

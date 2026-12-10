@@ -1,6 +1,7 @@
 mod hcs;
 mod runtime;
 mod seed;
+mod vscode;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Parser, Subcommand};
@@ -109,7 +110,23 @@ enum Action {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    Code,
+    /// Register this sandbox with VS Code Remote Explorer (standard Remote - SSH).
+    Code {
+        #[arg(long, default_value = "open-vm-lite")]
+        alias: String,
+        /// Open /workspace in a new VS Code window after registration.
+        #[arg(long, conflicts_with_all=["unregister","status"])]
+        open: bool,
+        /// Remove only this sandbox's managed SSH block.
+        #[arg(long, conflicts_with = "status")]
+        unregister: bool,
+        /// Read-only registration status as JSON.
+        #[arg(long)]
+        status: bool,
+        /// SSH config used by Remote SSH; defaults to %USERPROFILE%/.ssh/config.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     Forward {
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
         host: u16,
@@ -524,17 +541,68 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
     s.mounts.push(Mount { target, share });
     save(home, &s)
 }
-fn code(home: &Path) -> Result<()> {
-    ready(home)?;
-    // Dedicated SSH config: do not overwrite the user's existing configuration.
-    let config = home.join("ssh_config");
-    fs::write(&config, format!("Host open-vm-lite\n    HostName {GUEST}\n    User developer\n    IdentityFile \"{}\"\n    UserKnownHostsFile \"{}\"\n    StrictHostKeyChecking yes\n    IdentitiesOnly yes\n    ForwardAgent no\n", home.join("id_ed25519").display(), home.join("known_hosts").display()))?;
+fn code(
+    home: &Path,
+    alias: &str,
+    open: bool,
+    unregister: bool,
+    status: bool,
+    config: Option<PathBuf>,
+) -> Result<()> {
+    if !cfg!(windows) {
+        bail!("VS Code integration requires Windows");
+    }
+    let s = state(home)?;
+    let home = normal_path(home)?;
+    let config = match config {
+        Some(p) => p,
+        None => vscode::default_config()?,
+    };
+    vscode::validate_alias(alias)?;
+    if status {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&vscode::status(&config, &home, alias, &s.name)?)?
+        );
+        return Ok(());
+    }
+    if !unregister {
+        if s.console_only {
+            bail!("Console-only sandbox has no SSH networking");
+        }
+        for file in ["id_ed25519", "known_hosts"] {
+            if !home.join(file).is_file() {
+                bail!("Missing sandbox SSH file: {file}");
+            }
+        }
+    }
+    let changed = vscode::update(&config, &home, alias, &s.name, unregister)?;
+    if unregister {
+        println!(
+            "SSH registration {}: {alias} ({})",
+            if changed { "removed" } else { "not present" },
+            config.display()
+        );
+        return Ok(());
+    }
     println!(
-        "VS Code Remote SSH: set remote.SSH.configFile to {}",
+        "SSH host {}: {alias} ({})",
+        if changed {
+            "registered"
+        } else {
+            "already registered"
+        },
         config.display()
     );
-    println!("Then connect to open-vm-lite and open /workspace.");
-    // VS Code uses its configured SSH config; avoid changing global settings.
+    println!("VS Code Remote Explorer > SSH: refresh and select {alias}. Start the VM separately if stopped.");
+    println!("If remote.SSH.configFile was customized, set it to this file or reset it for the default config.");
+    println!("For guests without internet, set remote.SSH.localServerDownload to always.");
+    if vscode::status(&config, &home, alias, &s.name)?["includes_present"] == true {
+        eprintln!("SSH config contains Include directives; check ssh -G {alias} for conflicts with included hosts/options.");
+    }
+    if open {
+        vscode::open(alias)?;
+    }
     Ok(())
 }
 fn main() -> Result<()> {
@@ -650,16 +718,19 @@ fn main() -> Result<()> {
             } else {
                 ready(&home)?;
             }
-            checked(
-                ssh(&home)
-                    .arg("-tt")
-                    .arg(format!("developer@{GUEST}"))
-                    .arg(if recovery {
-                        "cd /workspace 2>/dev/null || cd ~; exec bash -l"
-                    } else {
-                        "cd /workspace && exec bash -l"
-                    }),
-            )?;
+            let status = ssh(&home)
+                .arg("-tt")
+                .arg(format!("developer@{GUEST}"))
+                .arg(if recovery {
+                    "cd /workspace 2>/dev/null || cd ~; exec bash -l"
+                } else {
+                    "cd /workspace && exec bash -l"
+                })
+                .status()
+                .context("launch interactive SSH")?;
+            if !status.success() && status.code() != Some(130) {
+                bail!("Interactive SSH failed: {status}");
+            }
         }
         Action::Exec { args } => {
             ready(&home)?;
@@ -671,7 +742,13 @@ fn main() -> Result<()> {
                 ),
             )?;
         }
-        Action::Code => code(&home)?,
+        Action::Code {
+            alias,
+            open,
+            unregister,
+            status,
+            config,
+        } => code(&home, &alias, open, unregister, status, config)?,
         Action::Forward { host: port, guest } => {
             ready(&home)?;
             checked(ssh(&home).args([
@@ -811,5 +888,11 @@ mod tests {
     fn cli_parse() {
         assert!(Cli::try_parse_from(["open-vm-lite", "exec", "python", "--version"]).is_ok());
         assert!(Cli::try_parse_from(["open-vm-lite", "shell", "--recovery"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["open-vm-lite", "code", "--alias", "debian-dev", "--open"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["open-vm-lite", "code", "--status", "--unregister"]).is_err());
+        assert!(Cli::try_parse_from(["open-vm-lite", "code", "--open", "--unregister"]).is_err());
     }
 }

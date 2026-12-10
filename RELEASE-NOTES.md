@@ -59,3 +59,8 @@ Guest serial login, sudo and eth0 address verified on Windows 19045. The firstbo
 ### Clean-init regression coverage
 
 Direct dpkg installation of all 11 packages succeeded on the running Debian guest. New seed ISO generation is covered for SSH-only and serial-login; both were validated against the image's cloud-init 22.4.2 schema. Added rootless offline installer regressions to CI and expanded the real Windows smoke script to verify schema, cloud-init, dpkg audit, guest tools, SSH and restart persistence. No new VHDX required. Full fresh Windows init/boot still needs runtime verification.
+
+
+### Standard VS Code Remote Explorer integration
+
+Clean Windows 19045 init, Debian boot, valid cloud-config, automatic offline dpkg, interactive SSH and remote exec verified from runtime logs. code now registers a managed SSH alias in the user's normal OpenSSH config rather than requiring a separate VS Code config file. Supports --alias, --config, --open, --status and --unregister; refuses exact existing aliases and foreign managed owners, preserves unrelated config and existing ACLs, and does not modify VS Code settings or start the VM. Uses Microsoft's existing Remote - SSH extension; no new extension/daemon. An interactive shell exit status 130 is treated as a normal Ctrl+C-related disconnect, not a VM failure; exec failure handling remains unchanged. The standard SSH alias and VS Code UI still require real Windows runtime testing.
