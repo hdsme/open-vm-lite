@@ -175,7 +175,7 @@ Download [deploy.ps1](https://github.com/hdsme/open-vm-lite/releases/download/v1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1
 ```
 
-The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and registers the Remote SSH alias. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. The native CLI flag `init --save-account` enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. The script requires the matching executable with --save-account support for a new VM. An existing VM without account.txt is reused without resetting or reissuing the old password.
+The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and registers the Remote SSH alias. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. Every new `init` automatically enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. Use the matching updated executable with automatic account.txt creation. An existing VM without account.txt is reused without resetting or reissuing the old password.
 
 For LTSC 2019, first test private networking with `-Network Offline`. To opt into experimental HNS NAT use `-Network HnsNat` on a fresh sandbox, or after gracefully stopping the existing offline VM. Default Auto reuses the existing backend and selects WinNAT for a fresh VM. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. Full LTSC network runtime remains unverified.
 
@@ -206,7 +206,7 @@ $vmHome = "$env:LOCALAPPDATA\OpenVMLite-HCS"
 .\open-vm-lite.exe --home $vmHome init --memory 512
 ```
 
-Internet is enabled by default. The command copies the original image into the sandbox state directory and creates SSH keys and a seed ISO. For an explicit source image use `init --image D:\Images\debian12.vhdx`. For a serial login password add `--serial-login` at initialization. Choose `--memory 1024` for VS Code if host resources permit.
+Internet is enabled by default. The command copies the original image into the sandbox state directory and creates SSH keys and a seed ISO. For an explicit source image use `init --image D:\Images\debian12.vhdx`. Local serial credentials are automatically saved to account.txt in the protected state directory. Choose `--memory 1024` for VS Code if host resources permit.
 
 An existing nonempty state directory is never overwritten. Use the same `--home` for subsequent commands. PowerShell's automatic `$HOME` variable is read-only: use `$vmHome` instead.
 
@@ -399,7 +399,7 @@ Targets must be /workspace or permitted descendants of /workspace or /mnt. Mount
 .\open-vm-lite.exe --home $vmHome console --interactive
 ```
 
-The console uses the VM's COM1 named pipe. Interactive mode requires a local guest login; press Enter at the prompt. If initialized with --serial-login, use developer and the random password shown at init. Ctrl+] detaches without stopping the VM. SSH password authentication remains disabled. If SSH is available, `shell --recovery` connects with pinned keys even if provisioning has failed.
+The console uses the VM's COM1 named pipe. Interactive mode requires a local guest login; press Enter at the prompt. For newly initialized VMs, use developer and the random password saved in account.txt. Older VMs retain their original credentials. Ctrl+] detaches without stopping the VM. SSH password authentication remains disabled. If SSH is available, `shell --recovery` connects with pinned keys even if provisioning has failed.
 
 For a completely network-free diagnostic environment:
 
@@ -410,7 +410,7 @@ $consoleHome = "$env:LOCALAPPDATA\OpenVMLite-Console"
 .\open-vm-lite.exe --home $consoleHome stop
 ```
 
-Console-only mode implies serial login. No SSH, exec, forward, mount or Remote Explorer support in this mode.
+Console-only mode also automatically saves serial credentials. No SSH, exec, forward, mount or Remote Explorer support in this mode.
 
 ## CLI reference
 
@@ -465,7 +465,7 @@ OpenVMLite-HCS/
   known_hosts        # pinned guest host identity
 ```
 
-Guest files live on linux.vhdx unless mounted from the host. The original downloaded image remains unchanged. The state directory is restricted to the initializing Windows account and SYSTEM. The seed includes the guest private host key and optional local serial password; the standalone guest private key is removed after seed creation.
+Guest files live on linux.vhdx unless mounted from the host. The original downloaded image remains unchanged. The state directory is restricted to the initializing Windows account and SYSTEM. The seed includes the guest private host key and local serial password for newly initialized VMs; the standalone guest private key is removed after seed creation.
 
 To update Open VM Lite, replace the EXE after verifying its checksum and use the same state directory. Updating the binary does not regenerate the existing disk or seed. For backup, first stop the VM gracefully and securely copy the state directory including keys; no dedicated snapshot or restore command is implemented.
 
@@ -652,7 +652,7 @@ From the extracted portable distribution, run elevated with a verified base imag
 .\smoke-hcs.ps1 -Exe .\open-vm-lite.exe -Image .\debian12.vhdx -Memory 512
 ```
 
-Stop/down any other networked sandbox first to free the fixed subnet. The test creates an unused state directory, checks boot, SSH, cloud-init schema, package audit, guest tools, default Internet, persistence across stop/start, disposable SSH config registration/authentication/removal and teardown. It retains test state and attempts graceful cleanup. Use -Offline for SSH-only testing, -InternetMigration for upgrading an offline sandbox, or -SerialLogin to additionally enable local console credentials. Add -HnsNat for the explicit experimental HNS-managed NAT path (also supported with -InternetMigration). It does not verify the VS Code UI or SMB mount.
+Stop/down any other networked sandbox first to free the fixed subnet. The test creates an unused state directory, checks boot, SSH, cloud-init schema, package audit, guest tools, default Internet, persistence across stop/start, disposable SSH config registration/authentication/removal and teardown. It retains test state and attempts graceful cleanup. Use -Offline for SSH-only testing or -InternetMigration for upgrading an offline sandbox. Local console credentials are always saved automatically; -SerialLogin is retained only for old smoke-test callers. Add -HnsNat for the explicit experimental HNS-managed NAT path (also supported with -InternetMigration). It does not verify the VS Code UI or SMB mount.
 
 ### Release workflow
 

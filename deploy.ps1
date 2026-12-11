@@ -110,12 +110,12 @@ Write-Host '[2/5] Verify host and initialize or reuse VM'
 Invoke-VM -Arguments @('doctor')
 Invoke-VM -Arguments @('hcs-check')
 if (-not $existing) {
-    # Refuse older executables before init: no password parsing or stdout capture.
+    # Current CLI saves account.txt automatically on every fresh init.
     $initHelp = (Invoke-VM -Arguments @('init','--help') | Out-String)
-    if ($initHelp -notmatch '--save-account') {
-        throw 'This deploy.ps1 requires the updated open-vm-lite.exe supporting init --save-account.'
+    if ($initHelp -notmatch 'automatically saves serial credentials to account.txt') {
+        throw 'Use the matching updated open-vm-lite.exe with automatic account.txt creation.'
     }
-    $initArgs = @('init','--image',$Image,'--memory',"$Memory",'--save-account')
+    $initArgs = @('init','--image',$Image,'--memory',"$Memory")
     switch ($Network) {
         'Offline' { $initArgs += '--offline' }
         'HnsNat' { $initArgs += '--hns-nat' }

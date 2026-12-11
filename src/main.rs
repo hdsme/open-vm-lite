@@ -55,7 +55,7 @@ enum Action {
         #[arg(long, default_value_t = 0)]
         boot_timeout: u32,
     },
-    /// Import a prepared Debian cloud VHDX (original is never modified).
+    /// Import a prepared Debian cloud VHDX; automatically saves serial credentials to account.txt.
     Init {
         #[arg(long)]
         /// Defaults to debian12.vhdx next to the executable.
@@ -71,13 +71,12 @@ enum Action {
         /// Experimental NAT managed by HNS instead of NetNat CIM.
         #[arg(long, conflicts_with_all = ["offline", "console_only"])]
         hns_nat: bool,
-        /// Enable a random local serial login password (SSH password auth remains disabled).
-        #[arg(long)]
+        // Accept old automation flags silently; all new VMs now save credentials.
+        #[arg(long, hide = true)]
         serial_login: bool,
-        /// Enable serial login and save credentials privately in account.txt instead of printing.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         save_account: bool,
-        /// Skip HCN entirely; use local serial Linux shell (implies --serial-login).
+        /// Skip HCN entirely; use local serial Linux shell.
         #[arg(long, conflicts_with = "internet")]
         console_only: bool,
     },
@@ -346,26 +345,9 @@ fn pubkey(path: &Path) -> Result<String> {
     }
     Ok(format!("{ty} {key}"))
 }
-#[derive(Clone, Copy)]
-enum SerialLogin {
-    Disabled,
-    Print,
-    Save,
-}
-
-fn serial_login_mode(serial: bool, console_only: bool, save_account: bool) -> SerialLogin {
-    if save_account {
-        SerialLogin::Save
-    } else if serial || console_only {
-        SerialLogin::Print
-    } else {
-        SerialLogin::Disabled
-    }
-}
-
 // Called only after the state directory has been restricted by init.
 // CreateNew refuses existing files, including existing symlinks. The password
-// is never passed through an external process or printed in Save mode.
+// is never passed through an external process or printed by init.
 fn write_serial_account(home: &Path, password: &str, console_only: bool) -> Result<()> {
     if password.len() != 32
         || !password
@@ -407,7 +389,6 @@ fn init(
     memory: u32,
     internet: bool,
     hns_nat: bool,
-    serial_login: SerialLogin,
     console_only: bool,
 ) -> Result<()> {
     if !cfg!(windows) {
@@ -447,10 +428,7 @@ fn init(
     } else {
         host("ssh_preflight", &[])?;
     }
-    let password = match serial_login {
-        SerialLogin::Disabled => None,
-        SerialLogin::Print | SerialLogin::Save => Some(runtime::password()?),
-    };
+    let password = runtime::password()?;
     fs::create_dir_all(home)?;
     let home = normal_path(home)?;
     // Restrict access to the current account and SYSTEM before generating keys.
@@ -475,7 +453,7 @@ fn init(
     let server = pubkey(&home.join("host_ed25519.pub"))?;
     fs::write(home.join("known_hosts"), format!("{GUEST} {server}\n"))?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
-    let user_data = guest_user_data(&client, &server, &private, password.as_deref())?;
+    let user_data = guest_user_data(&client, &server, &private, Some(&password))?;
     let net = guest_network_config(internet, console_only);
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
@@ -489,22 +467,14 @@ fn init(
         )?,
     )?;
     fs::remove_file(home.join("host_ed25519"))?;
-    if let (SerialLogin::Save, Some(password)) = (serial_login, password.as_deref()) {
-        write_serial_account(&home, password, console_only)?;
-    }
+    write_serial_account(&home, &password, console_only)?;
     save(&home, &s)?;
     println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if hns_nat {"experimental HNS NAT"} else if internet {"Internet NAT enabled"} else {"private network only"});
-    if let Some(password) = password {
-        match serial_login {
-            SerialLogin::Save => println!(
-                "Local serial credentials saved to {}",
-                home.join("account.txt").display()
-            ),
-            SerialLogin::Print => println!("Local serial login: developer / {password}"),
-            SerialLogin::Disabled => unreachable!(),
-        }
-        eprintln!("Save this credential securely. It is present in the ACL-restricted seed ISO and guest cloud-init data; SSH password auth stays disabled.");
-    }
+    println!(
+        "Local serial credentials saved to {}",
+        home.join("account.txt").display()
+    );
+    eprintln!("Keep account.txt and seed.iso private. SSH password authentication stays disabled.");
     Ok(())
 }
 fn internet_default(offline: bool, console_only: bool) -> bool {
@@ -813,8 +783,8 @@ fn main() -> Result<()> {
             internet: _,
             offline,
             hns_nat,
-            serial_login,
-            save_account,
+            serial_login: _,
+            save_account: _,
             console_only,
         } => {
             let internet = internet_default(offline, console_only);
@@ -825,15 +795,7 @@ fn main() -> Result<()> {
                     .context("missing executable directory")?
                     .join("debian12.vhdx"),
             };
-            init(
-                &home,
-                &image,
-                memory,
-                internet,
-                hns_nat,
-                serial_login_mode(serial_login, console_only, save_account),
-                console_only,
-            )?;
+            init(&home, &image, memory, internet, hns_nat, console_only)?;
         }
         Action::Start {
             no_wait,
@@ -1140,24 +1102,26 @@ mod tests {
         );
     }
     #[test]
-    fn account_mode_and_file_creation() {
-        assert!(matches!(
-            serial_login_mode(false, false, false),
-            SerialLogin::Disabled
-        ));
-        assert!(matches!(
-            serial_login_mode(true, false, false),
-            SerialLogin::Print
-        ));
-        assert!(matches!(
-            serial_login_mode(false, true, false),
-            SerialLogin::Print
-        ));
-        assert!(matches!(
-            serial_login_mode(false, false, true),
-            SerialLogin::Save
-        ));
-        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--save-account"]).is_ok());
+    fn account_file_creation_and_legacy_cli_compatibility() {
+        use clap::CommandFactory;
+        for args in [
+            vec!["open-vm-lite", "init"],
+            vec!["open-vm-lite", "init", "--offline"],
+            vec!["open-vm-lite", "init", "--hns-nat"],
+            vec!["open-vm-lite", "init", "--console-only"],
+            vec!["open-vm-lite", "init", "--serial-login"],
+            vec!["open-vm-lite", "init", "--save-account"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        let mut cmd = Cli::command();
+        let help = cmd
+            .find_subcommand_mut("init")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("--save-account"));
+        assert!(!help.contains("--serial-login"));
         let home = std::env::temp_dir().join(format!(
             "ovml-account-test-{}-{}",
             std::process::id(),

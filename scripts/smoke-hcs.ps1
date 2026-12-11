@@ -10,7 +10,7 @@ param(
     [switch]$Offline,
     [switch]$InternetMigration,
     [switch]$HnsNat, # opt-in experimental native HNS NAT
-    [switch]$SerialLogin
+    [switch]$SerialLogin # legacy no-op: account.txt is always generated
 )
 $ErrorActionPreference='Stop'
 if ($Offline -and ($Internet -or $InternetMigration -or $HnsNat)) { throw 'Offline conflicts with Internet/InternetMigration/HnsNat' }
@@ -28,9 +28,9 @@ try {
     $initArgs=@('init','--image',$imagePath,'--memory',"$Memory")
     if ($Offline -or $InternetMigration) { $initArgs += '--offline' } elseif ($Internet) { $initArgs += '--internet' }
     if ($HnsNat -and -not $InternetMigration) { $initArgs += '--hns-nat' }
-    if ($SerialLogin) { $initArgs += '--save-account' }
     Invoke-VM @initArgs
     $initialized=$true
+    if (-not (Test-Path -LiteralPath (Join-Path $HomePath "account.txt") -PathType Leaf)) { throw "Missing automatic account.txt" }
     Invoke-VM start --boot-timeout 90
     Invoke-VM stats
     Invoke-VM exec uname -a

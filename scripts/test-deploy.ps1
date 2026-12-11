@@ -26,7 +26,7 @@ if ((Get-VMMode ('{"console_only":true,"network":{"internet":false}}' | ConvertF
 }
 # Credential generation and no-overwrite behavior are covered by Rust tests.
 $scriptText = Get-Content -LiteralPath $source -Raw
-if ($scriptText -notmatch '--save-account' -or $scriptText -match 'Local serial login: developer /') {
+if ($scriptText -notmatch 'account.txt' -or $scriptText -match '--save-account|--serial-login|Local serial login: developer /') {
     throw 'Deployment must delegate credential persistence to the native CLI'
 }
 Write-Host 'PASS: deploy mode compatibility and native account persistence contract'

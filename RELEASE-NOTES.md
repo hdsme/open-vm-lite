@@ -17,11 +17,11 @@ Run elevated Windows PowerShell:
 
     .\open-vm-lite.exe doctor
     .\open-vm-lite.exe hcs-check
-    .\open-vm-lite.exe init --memory 512 --serial-login
+    .\open-vm-lite.exe init --memory 512
     .\open-vm-lite.exe start --boot-timeout 90
     .\open-vm-lite.exe shell
 
-The optional serial password is generated at init and stored in the protected seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See README for setup, cleanup, networking, mount security and the real Windows smoke-test script.
+The serial password is generated automatically at init and saved to protected account.txt and seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See README for setup, cleanup, networking, mount security and the real Windows smoke-test script.
 
 Do not enable Hyper-V-All or WSL for this backend. The included enable-host.ps1 only enables VirtualMachinePlatform and OpenSSH if needed. The app does not change optional features automatically. The CLI is not Authenticode signed. Debian packages are subject to their respective licenses; see the repository guest package/source manifests and Debian cloud image archive.
 
@@ -81,4 +81,6 @@ Build 17763.9623 with VMP-only successfully created a native HCS VM and booted D
 
 ### One-command deployment
 
-Added deploy.ps1 to the portable distribution: prepares the host without forced reboot, creates or resumes a sandbox, uses native init --save-account to store newly generated serial credentials inside the restricted state directory without printing the password, validates guest readiness and optionally registers Remote SSH. Explicit offline/HNS NAT modes supported.
+Added deploy.ps1 to the portable distribution: prepares the host without forced reboot, creates or resumes a sandbox, automatically stores newly generated serial credentials inside the restricted state directory without printing the password, validates guest readiness and optionally registers Remote SSH. Explicit offline/HNS NAT modes supported.
+
+All new init modes now enable serial login and save account.txt automatically, with no required account flag and no password printed. Old --serial-login and --save-account flags are accepted silently for compatibility. Existing VM state is unchanged.
