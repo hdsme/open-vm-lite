@@ -12,3 +12,7 @@
 
 __pycache__/
 *.pyc
+
+# Local deployment state and serial credentials
+/OpenVMLite*/
+account.txt

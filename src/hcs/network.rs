@@ -13,6 +13,8 @@ pub struct Network {
     pub endpoint_id: String,
     pub name: String,
     pub internet: bool,
+    #[serde(default)]
+    pub hns_nat: bool,
 }
 
 pub fn valid_guid(s: &str) -> bool {
@@ -63,48 +65,86 @@ fn verify_owned_endpoint(v: &Value, n: &Network) -> anyhow::Result<()> {
 
 #[cfg(any(windows, test))]
 fn query_schema() -> &'static str {
-    r#"{"SchemaVersion":{"Major":2,"Minor":0}}"#
+    r#"{"SchemaVersion":{"Major":2,"Minor":0},"Flags":1}"#
 }
 
-// HCN owns the management port; Windows may truncate or rename its adapter.
+// HCN detailed responses and HNS v1 responses expose the same host-port
+// allocation at different paths. Never infer ownership from adapter aliases.
 #[cfg(any(windows, test))]
-fn management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
-    use anyhow::{bail, Context};
+fn verify_network(v: &Value, n: &Network, legacy: bool) -> anyhow::Result<()> {
+    use anyhow::bail;
     let id = v["ID"].as_str().unwrap_or("").trim_matches(['{', '}']);
+    let owner = v["Owner"].as_str().unwrap_or("");
+    let kind = v["Type"].as_str();
+    // HCN omits the zero-valued NAT network type (see Microsoft hcsshim).
+    // HNS v1 supplies a textual Type; do not default its missing value.
+    let matches_type = if n.hns_nat {
+        kind.is_some_and(|t| t.eq_ignore_ascii_case("NAT")) || (!legacy && v.get("Type").is_none())
+    } else {
+        kind.is_some_and(|t| t.eq_ignore_ascii_case("Internal"))
+    };
     if !id.eq_ignore_ascii_case(&n.network_id)
         || v["Name"] != n.name
-        || v["Owner"] != n.name
-        || v["Type"] != "Internal"
+        || ((!legacy || !owner.is_empty()) && owner != n.name)
+        || !matches_type
     {
-        bail!("HCN management adapter: network ownership mismatch");
+        bail!("HCN/HNS network ownership or type mismatch: {v}");
     }
-    let Some(allocators) = v
-        .pointer("/Health/Extra/Resources/Allocators")
-        .and_then(Value::as_array)
-    else {
-        return Ok(None);
-    };
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
+    verify_network(v, n, false)?;
+    management_allocators(v)
+}
+
+#[cfg(any(windows, test))]
+fn legacy_management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
+    verify_network(v, n, true)?;
+    management_allocators(v)
+}
+
+#[cfg(any(windows, test))]
+fn management_allocators(v: &Value) -> anyhow::Result<Option<String>> {
+    use anyhow::bail;
     let mut ids = Vec::new();
-    for a in allocators {
-        if a["ManagementPort"] != true || a["Tag"] != "Host Vnic" {
+    for path in [
+        "/Health/Extra/Resources/Allocators",
+        "/Resources/Allocators",
+    ] {
+        let Some(allocators) = v.pointer(path).and_then(Value::as_array) else {
             continue;
-        }
-        let guid = a["InterfaceGuid"]
-            .as_str()
-            .context("HCN management port lacks InterfaceGuid")?
-            .trim_matches(['{', '}']);
-        if !valid_guid(guid) {
-            bail!("Invalid HCN management interface GUID: {guid}");
-        }
-        let normalized = guid.to_ascii_lowercase();
-        if !ids.contains(&normalized) {
-            ids.push(normalized);
+        };
+        for a in allocators {
+            if a["ManagementPort"] != true || a["Tag"] != "Host Vnic" {
+                continue;
+            }
+            let mut found = false;
+            for key in ["InterfaceGuid", "AdapterNetCfgInstanceId"] {
+                let Some(value) = a.get(key) else { continue };
+                if value.is_null() || value.as_str() == Some("") {
+                    continue;
+                }
+                let guid = value.as_str().unwrap_or("").trim_matches(['{', '}']);
+                if !valid_guid(guid) {
+                    bail!("Invalid HCN management interface {key}: {value}");
+                }
+                found = true;
+                let normalized = guid.to_ascii_lowercase();
+                if !ids.contains(&normalized) {
+                    ids.push(normalized);
+                }
+            }
+            if !found {
+                bail!("HCN management port lacks an interface GUID");
+            }
         }
     }
     match ids.len() {
         0 => Ok(None),
         1 => Ok(ids.pop()),
-        _ => bail!("Multiple HCN management interfaces; refusing ambiguous adapter selection"),
+        _ => bail!("Multiple or contradictory HCN management interfaces; refusing ambiguous adapter selection"),
     }
 }
 
@@ -112,11 +152,12 @@ impl Network {
     pub fn valid(&self) -> bool {
         valid_guid(&self.network_id)
             && valid_guid(&self.endpoint_id)
+            && (!self.hns_nat || self.internet)
             && self.network_id != self.endpoint_id
             && self.name == format!("OpenVMLite-{}", &self.network_id[..8])
     }
     pub fn settings(&self) -> Value {
-        json!({"Name":self.name,"Owner":self.name,"SchemaVersion":{"Major":2,"Minor":0},"Type":"Internal",
+        json!({"Name":self.name,"Owner":self.name,"SchemaVersion":{"Major":2,"Minor":0},"Type":if self.hns_nat {"NAT"} else {"Internal"},
             "Ipams":[{"Type":"Static","Subnets":[{"IpAddressPrefix":SUBNET,
                 "Routes":[{"NextHop":HOST,"DestinationPrefix":"0.0.0.0/0"}]}]}]})
     }
@@ -369,6 +410,7 @@ mod windows {
             endpoint_id,
             name,
             internet,
+            hns_nat: false,
         })
     }
     pub fn new_id() -> Result<String> {
@@ -378,7 +420,7 @@ mod windows {
         let a = Api::load()?;
         match a.open(&Guid::parse(&n.network_id)?, false)? {
             Some(h) => {
-                a.verify(&h, &n.name, false, &n.network_id)?;
+                verify_network(&a.query(&h, false)?, n, false)?;
                 Ok(true)
             }
             None => Ok(false),
@@ -405,7 +447,7 @@ mod windows {
                 h
             }
         };
-        a.verify(&net, &n.name, false, &n.network_id)?;
+        verify_network(&a.query(&net, false)?, n, false)?;
         let endpoint = match a.open(&eid, true)? {
             Some(h) => h,
             None => {
@@ -460,7 +502,7 @@ mod windows {
         let nid = Guid::parse(&n.network_id)?;
         remove_endpoint(n)?;
         if let Some(h) = a.open(&nid, false)? {
-            a.verify(&h, &n.name, false, &n.network_id)?;
+            verify_network(&a.query(&h, false)?, n, false)?;
             drop(h);
             a.delete(&nid, false)?;
         }
@@ -471,19 +513,35 @@ mod windows {
         let Some(h) = a.open(&Guid::parse(&n.network_id)?, false)? else {
             return Ok(None);
         };
-        // The management port can appear asynchronously after creation.
+        // Request detailed properties, then try the read-only legacy HNS view.
+        // Keep the failed response in the error: start may roll back the network.
+        let mut last = Value::Null;
         for _ in 0..40 {
-            let v = a.query(&h, false)?;
-            if let Some(guid) = management_interface(&v, n)? {
+            last = a.query(&h, false)?;
+            if let Some(guid) = management_interface(&last, n)? {
                 return Ok(Some(guid));
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        bail!(
-            "HCN network {} exists but has no verified management interface; run network-info",
-            n.name
-        )
+        let legacy = crate::host(
+            "network_legacy",
+            &[("CS_NETWORK", &n.name), ("CS_NETWORK_ID", &n.network_id)],
+        );
+        match legacy {
+            Ok(raw) => {
+                let v: Value = serde_json::from_str(&raw)
+                    .context("Invalid legacy HNS response")?;
+                if !v.is_null() {
+                    if let Some(guid) = legacy_management_interface(&v, n)? {
+                        return Ok(Some(guid));
+                    }
+                }
+                bail!("HCN network {} has no verified management interface; HCN={last}; HNS={v}", n.name);
+            }
+            Err(e) => bail!("HCN network {} has no verified management interface; HCN={last}; HNS query failed: {e}", n.name),
+        }
     }
+
     pub fn inspect(n: &Network) -> Result<Value> {
         let a = Api::load()?;
         let network = a
@@ -517,6 +575,7 @@ mod tests {
             endpoint_id: "faa0c1ae-a47c-4ade-bbb3-9c489df14182".into(),
             name: "OpenVMLite-abcdef12".into(),
             internet: false,
+            hns_nat: false,
         };
         let v = json!({"ID":NID,"Name":n.name,"Owner":n.name,"Type":"Internal","Health":{"Extra":{"Resources":{"Allocators":[
             {"ManagementPort":true,"Tag":"Host Vnic","NicFriendlyName":"OpenVMLite-abcd",
@@ -575,6 +634,43 @@ mod tests {
     fn query_uses_explicit_hcn_v2() {
         let v: Value = serde_json::from_str(query_schema()).unwrap();
         assert_eq!(v["SchemaVersion"], json!({"Major":2,"Minor":0}));
+        assert_eq!(v["Flags"], 1);
+    }
+    #[test]
+    fn legacy_management_uses_owned_network_and_explicit_host_port() {
+        let (n, v) = fixture();
+        let mut legacy = json!({"ID": n.network_id, "Name": n.name, "Type": "internal",
+            "Resources": v["Health"]["Extra"]["Resources"]});
+        let port = &mut legacy["Resources"]["Allocators"][0];
+        let guid = port["InterfaceGuid"].take();
+        port["AdapterNetCfgInstanceId"] = guid;
+        assert_eq!(
+            legacy_management_interface(&legacy, &n).unwrap().as_deref(),
+            Some("ff4873bb-2079-469a-b200-6b23bf8d0905")
+        );
+        legacy["Resources"]["Allocators"][0]["InterfaceGuid"] = n.endpoint_id.clone().into();
+        assert!(legacy_management_interface(&legacy, &n).is_err());
+        legacy["Name"] = "foreign".into();
+        assert!(legacy_management_interface(&legacy, &n).is_err());
+    }
+
+    #[test]
+    fn old_state_and_explicit_hns_nat_schema() {
+        let (mut n, mut v) = fixture();
+        let mut old = serde_json::to_value(&n).unwrap();
+        old.as_object_mut().unwrap().remove("hns_nat");
+        assert!(!serde_json::from_value::<Network>(old).unwrap().hns_nat);
+        n.hns_nat = true;
+        assert!(!n.valid());
+        n.internet = true;
+        assert!(n.valid());
+        assert_eq!(n.settings()["Type"], "NAT");
+        assert!(verify_network(&v, &n, false).is_err());
+        v.as_object_mut().unwrap().remove("Type");
+        assert!(verify_network(&v, &n, false).is_ok());
+        assert!(verify_network(&v, &n, true).is_err());
+        v["Type"] = "NAT".into();
+        assert!(management_interface(&v, &n).unwrap().is_some());
     }
     #[test]
     fn endpoint_accepts_v2_and_legacy_network_keys() {
@@ -608,6 +704,7 @@ mod tests {
             endpoint_id: "endpoint".into(),
             name: "OpenVMLite-test".into(),
             internet: false,
+            hns_nat: false,
         };
         assert_eq!(n.settings()["Type"], "Internal");
         assert_eq!(

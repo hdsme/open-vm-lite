@@ -42,6 +42,8 @@ pub fn net_host(action: &str, s: &State) -> Result<String> {
         action,
         &[
             ("CS_NETWORK", &s.network.name),
+            ("CS_NETWORK_ID", &s.network.network_id),
+            ("CS_HNS_NAT", if s.network.hns_nat { "1" } else { "0" }),
             ("CS_INTERFACE_GUID", &guid),
             ("CS_INTERNET", if s.network.internet { "1" } else { "0" }),
         ],
@@ -67,6 +69,9 @@ pub fn start(
             );
         }
         host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
+        if s.network.hns_nat {
+            eprintln!("Experimental HNS-managed NAT: if NetNat CIM is unavailable, foreign standalone NAT instances cannot be enumerated. Use only on a host without other NAT workloads.");
+        }
         let existed = if s.console_only {
             false
         } else {
@@ -98,7 +103,7 @@ pub fn start(
         if result.is_err() && !existed && !s.console_only {
             // Do not remove a live network after a console-only error or failed VM cleanup.
             if hcs::status_persistent(&s.name).is_ok_and(|p| p["State"] == "Stopped") {
-                if s.network.internet {
+                if s.network.internet && !s.network.hns_nat {
                     if let Err(e) = net_host("network_cleanup", s) {
                         eprintln!("NAT cleanup: {e}");
                     }
@@ -158,7 +163,7 @@ pub fn remove_network(s: &State) -> Result<()> {
         if s.console_only {
             return Ok(());
         }
-        if s.network.internet {
+        if s.network.internet && !s.network.hns_nat {
             net_host("network_cleanup", s)?;
         }
         hcs::network::remove(&s.network)

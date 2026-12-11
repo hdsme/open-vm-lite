@@ -109,9 +109,66 @@ function AssertNoRouteConflict($adapter) {
         throw "Sandbox subnet $prefix overlaps an existing Windows route: $detail. Refusing to change it."
     }
 }
+# Read only the HNS v1 view of the exact HCN-owned network. Rust validates
+# identity/type and allocator GUIDs; never select a virtual adapter by name.
+function GetOwnedLegacyNetwork {
+    AssertManagedNetwork
+    $id = [guid]::Parse($env:CS_NETWORK_ID)
+    $networks = @(Get-HnsNetwork)
+    if (@($networks | Where-Object { -not $_.ID -or -not $_.Name }).Count -gt 0) {
+        throw 'Invalid legacy HNS network enumeration'
+    }
+    $owned = @($networks | Where-Object { $_.ID -and ([guid]$_.ID -eq $id) })
+    if ($owned.Count -gt 1 -or ($owned.Count -eq 1 -and $owned[0].Name -ne $env:CS_NETWORK)) {
+        throw 'Legacy HNS network ID/name mismatch'
+    }
+    if ($owned.Count -eq 1) { return $owned[0] }
+}
+function AssertHnsNat {
+    AssertManagedNetwork
+    $id = [guid]::Parse($env:CS_NETWORK_ID)
+    $networks = @(Get-HnsNetwork)
+    if (@($networks | Where-Object { -not $_.ID -or -not $_.Name }).Count -gt 0) {
+        throw 'Invalid legacy HNS network enumeration'
+    }
+    $owned = @($networks | Where-Object { $_.ID -and ([guid]$_.ID -eq $id) })
+    if ($owned.Count -gt 1 -or ($owned.Count -eq 1 -and
+        ($owned[0].Name -ne $env:CS_NETWORK -or $owned[0].Type -ne 'NAT'))) {
+        throw 'HNS NAT network identity/type mismatch'
+    }
+    $foreign = @($networks | Where-Object {
+        (-not $_.Type -or $_.Type -in @('NAT','ICS','ConstrainedICS')) -and
+        (-not $_.ID -or ([guid]$_.ID -ne $id))
+    })
+    if ($foreign.Count -gt 0) {
+        throw "Foreign HNS NAT/ICS network exists: $($foreign.Name -join ', '). Refusing to create or share it."
+    }
+    # On LTSC 2019 VMP-only the driver exists but its CIM provider cannot load.
+    # Explicit --hns-nat opts into HNS ownership in this case; never reset NAT.
+    try {
+        $nats = @(Get-NetNat -ErrorAction Stop)
+    } catch {
+        if ($_.FullyQualifiedErrorId -match '0x80041013') { return }
+        throw
+    }
+    foreach ($nat in $nats) {
+        if ($owned.Count -ne 1 -or -not $nat.Name -or
+            ($nat.Name -ne $env:CS_NETWORK -and $nat.Name -ne $owned[0].NatName) -or
+            $nat.InternalIPInterfaceAddressPrefix -ne $prefix) {
+            throw "Foreign or unverifiable WinNAT configuration: $($nat.Name). Refusing HNS NAT setup."
+        }
+    }
+}
 function AssertSandboxNat {
     AssertManagedNetwork
-    $nats = @(Get-NetNat -ErrorAction Stop)
+    try {
+        $nats = @(Get-NetNat -ErrorAction Stop)
+    } catch {
+        if ($_.FullyQualifiedErrorId -match '0x80041013') {
+            throw 'NetNat CIM provider unavailable (0x80041013). Use init --offline or explicitly test init --hns-nat; existing offline guests can use internet --hns-nat after stop.'
+        }
+        throw
+    }
     $foreign = @($nats | Where-Object Name -ne $env:CS_NETWORK)
     if ($foreign.Count -gt 0) {
         $detail = ($foreign | ForEach-Object { "$($_.Name) [$($_.InternalIPInterfaceAddressPrefix)]" }) -join '; '
@@ -131,6 +188,11 @@ try {
                 if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Missing $command; enable Windows OpenSSH Client." }
             }
         }
+        'network_legacy' {
+            $owned = GetOwnedLegacyNetwork
+            if ($null -eq $owned) { Write-Output 'null' }
+            else { ConvertTo-Json -InputObject $owned -Depth 40 -Compress }
+        }
         'network_preflight' {
             if ((Get-Service hns -ErrorAction Stop).Status -ne 'Running') { throw 'Host Network Service is not running.' }
             foreach ($command in @('ssh.exe','ssh-keygen.exe')) {
@@ -141,7 +203,8 @@ try {
             if ($env:CS_INTERFACE_GUID) { $adapter = GetSandboxAdapterReady }
             AssertNoRouteConflict $adapter
             if ($env:CS_INTERNET -eq '1') {
-                $null = AssertSandboxNat
+                if ($env:CS_HNS_NAT -eq '1') { AssertHnsNat }
+                else { $null = AssertSandboxNat }
             }
         }
         'network_host' {
@@ -152,6 +215,19 @@ try {
             if ($conflict) { throw "Host IP $hostIp is assigned on a different adapter." }
             $ip = Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -IPAddress $hostIp -AddressFamily IPv4 -ErrorAction SilentlyContinue
             if ($ip -and $ip.PrefixLength -ne 24) { throw 'Managed adapter IP prefix mismatch' }
+            if ($env:CS_HNS_NAT -eq '1') {
+                # The gateway must be allocated by HNS itself. Do not readdress
+                # an HNS NAT interface or create a second standalone NAT.
+                AssertHnsNat
+                for ($i=0; $i -lt 40 -and (-not $ip -or $ip.AddressState -ne 'Preferred'); $i++) {
+                    Start-Sleep -Milliseconds 250
+                    $ip = Get-NetIPAddress -InterfaceIndex $adapter.ifIndex -IPAddress $hostIp -AddressFamily IPv4 -ErrorAction SilentlyContinue
+                }
+                if (-not $ip -or $ip.PrefixLength -ne 24 -or $ip.AddressState -ne 'Preferred') {
+                    throw "HNS NAT did not assign usable gateway $hostIp/24; refusing to change its address. Inspect HNS metadata."
+                }
+                break
+            }
             if (-not $ip) { New-NetIPAddress -InterfaceIndex $adapter.ifIndex -IPAddress $hostIp -PrefixLength 24 | Out-Null }
             if ($env:CS_INTERNET -eq '1') {
                 $owned = AssertSandboxNat
@@ -162,9 +238,10 @@ try {
         }
         'network_cleanup' {
             AssertManagedNetwork
-            $owned = Get-NetNat -Name $env:CS_NETWORK -ErrorAction SilentlyContinue
+            $owned = @(Get-NetNat -ErrorAction Stop | Where-Object Name -eq $env:CS_NETWORK)
+            if ($owned.Count -gt 1) { throw "Ambiguous managed NAT" }
             if ($owned) {
-                if ($owned.InternalIPInterfaceAddressPrefix -ne $prefix) { throw 'Managed NAT prefix mismatch; refusing deletion' }
+                if ($owned[0].InternalIPInterfaceAddressPrefix -ne $prefix) { throw 'Managed NAT prefix mismatch; refusing deletion' }
                 $owned | Remove-NetNat -Confirm:$false
             }
         }

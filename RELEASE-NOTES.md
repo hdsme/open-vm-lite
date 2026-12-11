@@ -74,3 +74,11 @@ Network-enabled init now enables outbound WinNAT and IPv4 DNS by default, with -
 ### Windows CRLF guest script compatibility
 
 Windows runtime migration reported /bin/sh: set: Illegal option - after host NAT succeeded. Embedded guest scripts now normalize CRLF to LF before SSH execution and cloud-init injection, and .gitattributes enforces LF for Linux guest files. A regression reproduces the shell failure and verifies the normalized command executes successfully. Existing NAT, disk and SSH identity are retained; retry internet after updating the EXE.
+
+### Windows 10 LTSC 2019 network compatibility (experimental)
+
+Build 17763.9623 with VMP-only successfully created a native HCS VM and booted Debian to early systemd. Offline init worked, but HCN management interface metadata was missing and the WinNAT CIM provider reported 0x80041013 even after starting the driver. HCN queries now request Detailed (Flags=1), with exact-ID legacy HNS resource lookup when the modern allocator data is absent. Diagnostics retain the last network response before rollback. Added explicit init --hns-nat / internet --hns-nat mode using HCN NAT and HNS-managed gateway, preserving existing offline disks/keys during stopped-VM migration. Default WinNAT mode is unchanged; no silent NAT fallback. When CIM cannot load, independent standalone NAT cannot be enumerated, so the opt-in path is restricted to hosts without other NAT workloads. Windows 17763 runtime testing is still required; no guest image changes.
+
+### One-command deployment
+
+Added deploy.ps1 to the portable distribution: prepares the host without forced reboot, creates or resumes a sandbox, uses native init --save-account to store newly generated serial credentials inside the restricted state directory without printing the password, validates guest readiness and optionally registers Remote SSH. Explicit offline/HNS NAT modes supported.

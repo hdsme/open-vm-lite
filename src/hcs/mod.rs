@@ -146,6 +146,7 @@ pub fn schema_example(console_only: bool) -> Result<Value> {
         endpoint_id: "22222222-2222-4222-8222-222222222222".into(),
         name: "OpenVMLite-example".into(),
         internet: false,
+        hns_nat: false,
     };
     Ok(
         json!({"vm":persistent_schema(512,Path::new("linux.vhdx"),Path::new("seed.iso"),"OpenVMLite-example",(!console_only).then_some(&n))?,

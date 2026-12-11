@@ -9,10 +9,11 @@ param(
     [switch]$Internet, # legacy explicit enable
     [switch]$Offline,
     [switch]$InternetMigration,
+    [switch]$HnsNat, # opt-in experimental native HNS NAT
     [switch]$SerialLogin
 )
 $ErrorActionPreference='Stop'
-if ($Offline -and ($Internet -or $InternetMigration)) { throw 'Offline conflicts with Internet/InternetMigration' }
+if ($Offline -and ($Internet -or $InternetMigration -or $HnsNat)) { throw 'Offline conflicts with Internet/InternetMigration/HnsNat' }
 $exePath=(Resolve-Path -LiteralPath $Exe).Path
 $imagePath=(Resolve-Path -LiteralPath $Image).Path
 if (Test-Path -LiteralPath $HomePath) { throw 'Smoke test needs an unused HomePath' }
@@ -26,7 +27,8 @@ try {
     Invoke-VM hcs-check
     $initArgs=@('init','--image',$imagePath,'--memory',"$Memory")
     if ($Offline -or $InternetMigration) { $initArgs += '--offline' } elseif ($Internet) { $initArgs += '--internet' }
-    if ($SerialLogin) { $initArgs += '--serial-login' }
+    if ($HnsNat -and -not $InternetMigration) { $initArgs += '--hns-nat' }
+    if ($SerialLogin) { $initArgs += '--save-account' }
     Invoke-VM @initArgs
     $initialized=$true
     Invoke-VM start --boot-timeout 90
@@ -38,7 +40,13 @@ try {
     Invoke-VM exec sh -c 'sudo dpkg --audit >/tmp/ovml-dpkg-audit && test ! -s /tmp/ovml-dpkg-audit'
     Invoke-VM exec git --version
     Invoke-VM exec /sbin/mount.cifs -V
-    if ($InternetMigration) { Invoke-VM internet; Invoke-VM internet }
+    if ($InternetMigration) {
+        if ($HnsNat) {
+            Invoke-VM stop
+            Invoke-VM internet --hns-nat
+            Invoke-VM internet --hns-nat
+        } else { Invoke-VM internet; Invoke-VM internet }
+    }
     if (-not $Offline) {
         Invoke-VM exec ip -4 route show default
         Invoke-VM exec getent ahostsv4 update.code.visualstudio.com

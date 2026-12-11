@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -35,7 +36,11 @@ enum Action {
     /// Inspect only the HCN network and endpoint recorded in this sandbox.
     NetworkInfo,
     /// Enable persistent outbound Internet for an existing networked sandbox.
-    Internet,
+    Internet {
+        /// Experimental HNS-managed NAT; migrate an offline stopped VM.
+        #[arg(long)]
+        hns_nat: bool,
+    },
     /// Experimental ephemeral HCS VM; does not require the Hyper-V module.
     HcsProbe {
         #[arg(long, default_value_t = 256)]
@@ -63,9 +68,15 @@ enum Action {
         /// Disable Internet NAT; keep the private SSH network.
         #[arg(long)]
         offline: bool,
+        /// Experimental NAT managed by HNS instead of NetNat CIM.
+        #[arg(long, conflicts_with_all = ["offline", "console_only"])]
+        hns_nat: bool,
         /// Enable a random local serial login password (SSH password auth remains disabled).
         #[arg(long)]
         serial_login: bool,
+        /// Enable serial login and save credentials privately in account.txt instead of printing.
+        #[arg(long)]
+        save_account: bool,
         /// Skip HCN entirely; use local serial Linux shell (implies --serial-login).
         #[arg(long, conflicts_with = "internet")]
         console_only: bool,
@@ -335,12 +346,68 @@ fn pubkey(path: &Path) -> Result<String> {
     }
     Ok(format!("{ty} {key}"))
 }
+#[derive(Clone, Copy)]
+enum SerialLogin {
+    Disabled,
+    Print,
+    Save,
+}
+
+fn serial_login_mode(serial: bool, console_only: bool, save_account: bool) -> SerialLogin {
+    if save_account {
+        SerialLogin::Save
+    } else if serial || console_only {
+        SerialLogin::Print
+    } else {
+        SerialLogin::Disabled
+    }
+}
+
+// Called only after the state directory has been restricted by init.
+// CreateNew refuses existing files, including existing symlinks. The password
+// is never passed through an external process or printed in Save mode.
+fn write_serial_account(home: &Path, password: &str, console_only: bool) -> Result<()> {
+    if password.len() != 32
+        || !password
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("Invalid generated serial credential");
+    }
+    let path = home.join("account.txt");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .context("Create account.txt in protected state directory")?;
+    writeln!(file, "Username: developer")?;
+    writeln!(file, "Serial password: {password}")?;
+    writeln!(file, "SSH password authentication: disabled")?;
+    writeln!(file, "VM home: {}", home.display())?;
+    if !console_only {
+        writeln!(file, "SSH: developer@{GUEST}:22")?;
+        writeln!(
+            file,
+            "SSH private key path: {}",
+            home.join("id_ed25519").display()
+        )?;
+        writeln!(
+            file,
+            "Pinned known_hosts: {}",
+            home.join("known_hosts").display()
+        )?;
+    }
+    file.sync_all().context("Flush account.txt")?;
+    Ok(())
+}
+
 fn init(
     home: &Path,
     image: &Path,
     memory: u32,
     internet: bool,
-    serial_login: bool,
+    hns_nat: bool,
+    serial_login: SerialLogin,
     console_only: bool,
 ) -> Result<()> {
     if !cfg!(windows) {
@@ -366,7 +433,8 @@ fn init(
     // Fail before generating keys, touching state or copying the guest disk.
     host("hcs_preflight", &[("CS_MEMORY", &memory.to_string())])?;
     hcs::check()?;
-    let (name, network) = runtime::identity(internet)?;
+    let (name, mut network) = runtime::identity(internet)?;
+    network.hns_nat = hns_nat;
     let s = State {
         name,
         memory,
@@ -379,10 +447,9 @@ fn init(
     } else {
         host("ssh_preflight", &[])?;
     }
-    let password = if serial_login || console_only {
-        Some(runtime::password()?)
-    } else {
-        None
+    let password = match serial_login {
+        SerialLogin::Disabled => None,
+        SerialLogin::Print | SerialLogin::Save => Some(runtime::password()?),
     };
     fs::create_dir_all(home)?;
     let home = normal_path(home)?;
@@ -392,6 +459,10 @@ fn init(
         bail!("cannot determine current Windows account");
     }
     let user = String::from_utf8_lossy(&who.stdout).trim().to_owned();
+    // A caller may supply an existing empty directory with explicit ACEs.
+    // Reset those ACEs before dropping inherited access and granting our SID
+    // and SYSTEM. Both operations precede creation of any secret.
+    checked(Command::new("icacls.exe").arg(&home).arg("/reset"))?;
     checked(Command::new("icacls.exe").arg(&home).args([
         "/inheritance:r",
         "/grant:r",
@@ -418,10 +489,20 @@ fn init(
         )?,
     )?;
     fs::remove_file(home.join("host_ed25519"))?;
+    if let (SerialLogin::Save, Some(password)) = (serial_login, password.as_deref()) {
+        write_serial_account(&home, password, console_only)?;
+    }
     save(&home, &s)?;
-    println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if internet {"Internet NAT enabled"} else {"private network only"});
+    println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if hns_nat {"experimental HNS NAT"} else if internet {"Internet NAT enabled"} else {"private network only"});
     if let Some(password) = password {
-        println!("Local serial login: developer / {password}");
+        match serial_login {
+            SerialLogin::Save => println!(
+                "Local serial credentials saved to {}",
+                home.join("account.txt").display()
+            ),
+            SerialLogin::Print => println!("Local serial login: developer / {password}"),
+            SerialLogin::Disabled => unreachable!(),
+        }
         eprintln!("Save this credential securely. It is present in the ACL-restricted seed ISO and guest cloud-init data; SSH password auth stays disabled.");
     }
     Ok(())
@@ -439,14 +520,55 @@ fn guest_network_config(internet: bool, console_only: bool) -> String {
 
 // Existing initialized disks keep their original seed and instance identity.
 // Enable host NAT in-place, then configure persistent guest routing via pinned SSH.
-fn enable_internet(home: &Path) -> Result<()> {
+fn enable_internet(home: &Path, hns_nat: bool) -> Result<()> {
     let mut s = state(home)?;
     if s.console_only {
         bail!("Console-only VM has no NIC; use a network-enabled sandbox");
     }
+    let migrating_hns = hns_nat && !s.network.hns_nat;
+    if migrating_hns {
+        if s.network.internet {
+            bail!("Switching an existing WinNAT-enabled sandbox to HNS NAT is not supported; use a separate sandbox");
+        }
+        if runtime::status(&s)?["State"] != "Stopped" || !s.mounts.is_empty() {
+            bail!("Stop the offline VM and remove session mounts before HNS NAT migration");
+        }
+        // Remove only the old recorded internal network before changing its type.
+        // The disk, seed, SSH keys and VM identity are preserved.
+        runtime::remove_network(&s)?;
+        s.network.internet = true;
+        s.network.hns_nat = true;
+        runtime::net_host("network_preflight", &s)?;
+        save(home, &s)?;
+    }
     // Starting an old offline sandbox first allows the migration to work even
     // when its cloud-init seed lacks a default route. No new keys are generated.
-    ready(home)?;
+    if let Err(error) = ready(home) {
+        // If the experimental network could not even start the VM, restore the
+        // prior offline mode only after verified cleanup. Never change state
+        // back under a running VM or after an uncertain cleanup.
+        if migrating_hns && runtime::status(&s).is_ok_and(|p| p["State"] == "Stopped") {
+            let rollback = (|| -> Result<()> {
+                runtime::remove_network(&s)?;
+                s.network.internet = false;
+                s.network.hns_nat = false;
+                save(home, &s)
+            })();
+            match rollback {
+                Ok(()) => {
+                    return Err(error).context(
+                        "HNS NAT start failed; restored offline mode; disk and keys preserved",
+                    )
+                }
+                Err(e) => {
+                    return Err(error).context(format!(
+                    "HNS NAT start failed; offline rollback failed: {e}; inspect before retrying"
+                ))
+                }
+            }
+        }
+        return Err(error);
+    }
     s = state(home)?;
     s.network.internet = true;
     runtime::net_host("network_preflight", &s)?;
@@ -672,7 +794,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::to_string_pretty(&runtime::network_info(&state(&home)?)?)?
         ),
-        Action::Internet => enable_internet(&home)?,
+        Action::Internet { hns_nat } => enable_internet(&home, hns_nat)?,
         Action::HcsDiagnose => println!(
             "{}",
             serde_json::to_string_pretty(&runtime::diagnose(&home, &state(&home)?)?)?
@@ -690,7 +812,9 @@ fn main() -> Result<()> {
             memory,
             internet: _,
             offline,
+            hns_nat,
             serial_login,
+            save_account,
             console_only,
         } => {
             let internet = internet_default(offline, console_only);
@@ -701,7 +825,15 @@ fn main() -> Result<()> {
                     .context("missing executable directory")?
                     .join("debian12.vhdx"),
             };
-            init(&home, &image, memory, internet, serial_login, console_only)?;
+            init(
+                &home,
+                &image,
+                memory,
+                internet,
+                hns_nat,
+                serial_login_mode(serial_login, console_only, save_account),
+                console_only,
+            )?;
         }
         Action::Start {
             no_wait,
@@ -1000,7 +1132,59 @@ mod tests {
             Cli::try_parse_from(["open-vm-lite", "init", "--internet", "--console-only"]).is_err()
         );
         assert!(Cli::try_parse_from(["open-vm-lite", "internet"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "internet", "--hns-nat"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--hns-nat"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--hns-nat", "--offline"]).is_err());
+        assert!(
+            Cli::try_parse_from(["open-vm-lite", "init", "--hns-nat", "--console-only"]).is_err()
+        );
     }
+    #[test]
+    fn account_mode_and_file_creation() {
+        assert!(matches!(
+            serial_login_mode(false, false, false),
+            SerialLogin::Disabled
+        ));
+        assert!(matches!(
+            serial_login_mode(true, false, false),
+            SerialLogin::Print
+        ));
+        assert!(matches!(
+            serial_login_mode(false, true, false),
+            SerialLogin::Print
+        ));
+        assert!(matches!(
+            serial_login_mode(false, false, true),
+            SerialLogin::Save
+        ));
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--save-account"]).is_ok());
+        let home = std::env::temp_dir().join(format!(
+            "ovml-account-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&home).unwrap();
+        let password = "A".repeat(32);
+        assert!(write_serial_account(&home, "invalid", false).is_err());
+        assert!(!home.join("account.txt").exists());
+        write_serial_account(&home, &password, false).unwrap();
+        let saved = fs::read_to_string(home.join("account.txt")).unwrap();
+        assert!(saved.contains(&format!("Serial password: {password}")));
+        assert!(saved.contains("SSH password authentication: disabled"));
+        assert!(saved.contains("SSH: developer@192.168.230.2:22"));
+        assert!(write_serial_account(&home, &"B".repeat(32), false).is_err());
+        assert_eq!(fs::read_to_string(home.join("account.txt")).unwrap(), saved);
+        fs::remove_file(home.join("account.txt")).unwrap();
+        write_serial_account(&home, &password, true).unwrap();
+        let console = fs::read_to_string(home.join("account.txt")).unwrap();
+        assert!(!console.contains("SSH private key path:"));
+        assert!(!console.contains("SSH: developer@"));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
     #[test]
     fn cli_parse() {
         assert!(Cli::try_parse_from(["open-vm-lite", "exec", "python", "--version"]).is_ok());
