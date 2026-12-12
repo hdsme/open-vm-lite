@@ -1,9 +1,10 @@
 //! Dedicated HCN network settings (schema 2.0, no shared WSL/Docker switch).
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::net::Ipv4Addr;
 
 pub const SUBNET: &str = "192.168.230.0/24";
-pub const HOST: &str = "192.168.230.1";
+#[cfg(test)]
 pub const GUEST: &str = "192.168.230.2";
 pub const MAC: &str = "00-15-5D-7A-23-02";
 
@@ -15,6 +16,21 @@ pub struct Network {
     pub internet: bool,
     #[serde(default)]
     pub hns_nat: bool,
+    #[serde(default = "legacy_subnet")]
+    pub subnet: String,
+}
+
+pub fn legacy_subnet() -> String {
+    SUBNET.into()
+}
+
+/// A persisted canonical RFC1918 /24. Host and guest addresses are derived,
+/// never independently trusted from a state file.
+pub fn subnet_base(text: &str) -> Option<Ipv4Addr> {
+    let (ip, bits) = text.split_once('/')?;
+    let ip: Ipv4Addr = ip.parse().ok()?;
+    (bits == "24" && ip.is_private() && ip.octets()[3] == 0 && text == format!("{ip}/24"))
+        .then_some(ip)
 }
 
 pub fn valid_guid(s: &str) -> bool {
@@ -90,6 +106,16 @@ fn verify_network(v: &Value, n: &Network, legacy: bool) -> anyhow::Result<()> {
     {
         bail!("HCN/HNS network ownership or type mismatch: {v}");
     }
+    if let Some(ipams) = v.get("Ipams").and_then(Value::as_array) {
+        let prefixes: Vec<_> = ipams
+            .iter()
+            .flat_map(|ipam| ipam["Subnets"].as_array().into_iter().flatten())
+            .filter_map(|subnet| subnet["IpAddressPrefix"].as_str())
+            .collect();
+        if !prefixes.contains(&n.subnet.as_str()) {
+            bail!("HCN network subnet mismatch: expected {}; {v}", n.subnet);
+        }
+    }
     Ok(())
 }
 
@@ -152,21 +178,31 @@ impl Network {
     pub fn valid(&self) -> bool {
         valid_guid(&self.network_id)
             && valid_guid(&self.endpoint_id)
+            && subnet_base(&self.subnet).is_some()
             && (!self.hns_nat || self.internet)
             && self.network_id != self.endpoint_id
             && self.name == format!("OpenVMLite-{}", &self.network_id[..8])
     }
+    pub fn base(&self) -> Ipv4Addr {
+        subnet_base(&self.subnet).expect("validated private /24")
+    }
+    pub fn host_ip(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.base()) + 1)
+    }
+    pub fn guest_ip(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.base()) + 2)
+    }
     pub fn settings(&self) -> Value {
         json!({"Name":self.name,"Owner":self.name,"SchemaVersion":{"Major":2,"Minor":0},"Type":if self.hns_nat {"NAT"} else {"Internal"},
-            "Ipams":[{"Type":"Static","Subnets":[{"IpAddressPrefix":SUBNET,
-                "Routes":[{"NextHop":HOST,"DestinationPrefix":"0.0.0.0/0"}]}]}]})
+            "Ipams":[{"Type":"Static","Subnets":[{"IpAddressPrefix":self.subnet,
+                "Routes":[{"NextHop":self.host_ip().to_string(),"DestinationPrefix":"0.0.0.0/0"}]}]}]})
     }
 
     pub fn endpoint(&self) -> Value {
         json!({"Name":format!("{}-endpoint",self.name),"Owner":self.name,"SchemaVersion":{"Major":2,"Minor":0},
             "HostComputeNetwork":self.network_id,"MacAddress":MAC,
-            "IpConfigurations":[{"IpAddress":GUEST,"PrefixLength":24}],
-            "Routes":[{"NextHop":HOST,"DestinationPrefix":"0.0.0.0/0"}]})
+            "IpConfigurations":[{"IpAddress":self.guest_ip().to_string(),"PrefixLength":24}],
+            "Routes":[{"NextHop":self.host_ip().to_string(),"DestinationPrefix":"0.0.0.0/0"}]})
     }
 }
 
@@ -401,6 +437,37 @@ mod windows {
             result("HcnDelete", hr, e)
         }
     }
+    pub fn all_networks() -> Result<Vec<Value>> {
+        let a = Api::load()?;
+        type Enumerate = unsafe extern "system" fn(*const u16, *mut Error, *mut Error) -> Hr;
+        let p = unsafe { GetProcAddress(a._dll.0, c"HcnEnumerateNetworks".as_ptr()) };
+        if p.is_null() {
+            bail!("Missing HcnEnumerateNetworks");
+        }
+        let enumerate: Enumerate = unsafe { std::mem::transmute(p) };
+        let mut output = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        let hr = unsafe {
+            enumerate(
+                wide(r#"{"SchemaVersion":{"Major":2,"Minor":0},"Flags":0}"#).as_ptr(),
+                &mut output,
+                &mut error,
+            )
+        };
+        let output = take(output);
+        result("HcnEnumerateNetworks", hr, error)?;
+        let ids: Vec<String> =
+            serde_json::from_str(&output).context("Decode HCN network enumeration")?;
+        let mut networks = Vec::with_capacity(ids.len());
+        for id in ids {
+            let guid = Guid::parse(id.trim_matches(['{', '}']))?;
+            let handle = a
+                .open(&guid, false)?
+                .context("HCN network changed during enumeration; retry init")?;
+            networks.push(a.query(&handle, false)?);
+        }
+        Ok(networks)
+    }
     pub fn new_network(internet: bool) -> Result<Network> {
         let network_id = Guid::random()?.text();
         let endpoint_id = Guid::random()?.text();
@@ -411,6 +478,7 @@ mod windows {
             name,
             internet,
             hns_nat: false,
+            subnet: legacy_subnet(),
         })
     }
     pub fn new_id() -> Result<String> {
@@ -547,7 +615,9 @@ mod windows {
             .open(&Guid::parse(&n.endpoint_id)?, true)?
             .map(|h| a.query(&h, true))
             .transpose()?;
-        Ok(json!({"expected":n,"network":network,"endpoint":endpoint}))
+        Ok(
+            json!({"expected":n,"host_ip":n.host_ip(),"guest_ip":n.guest_ip(),"network":network,"endpoint":endpoint}),
+        )
     }
     pub fn check() -> Result<()> {
         let _ = Api::load()?;
@@ -556,8 +626,8 @@ mod windows {
 }
 #[cfg(windows)]
 pub use windows::{
-    check, ensure, exists, fresh_endpoint, host_interface, inspect, new_id, new_network, remove,
-    remove_endpoint,
+    all_networks, check, ensure, exists, fresh_endpoint, host_interface, inspect, new_id,
+    new_network, remove, remove_endpoint,
 };
 
 #[cfg(test)]
@@ -571,6 +641,7 @@ mod tests {
             name: "OpenVMLite-abcdef12".into(),
             internet: false,
             hns_nat: false,
+            subnet: legacy_subnet(),
         };
         let v = json!({"ID":NID,"Name":n.name,"Owner":n.name,"Type":"Internal","Health":{"Extra":{"Resources":{"Allocators":[
             {"ManagementPort":true,"Tag":"Host Vnic","NicFriendlyName":"OpenVMLite-abcd",
@@ -654,6 +725,13 @@ mod tests {
         let (mut n, mut v) = fixture();
         let mut old = serde_json::to_value(&n).unwrap();
         old.as_object_mut().unwrap().remove("hns_nat");
+        old.as_object_mut().unwrap().remove("subnet");
+        assert_eq!(
+            serde_json::from_value::<Network>(old.clone())
+                .unwrap()
+                .subnet,
+            SUBNET
+        );
         assert!(!serde_json::from_value::<Network>(old).unwrap().hns_nat);
         n.hns_nat = true;
         assert!(!n.valid());
@@ -693,6 +771,32 @@ mod tests {
         }
     }
     #[test]
+    fn dynamic_subnet_updates_hcn_and_guest_address() {
+        let (mut n, _) = fixture();
+        n.subnet = "172.29.100.0/24".into();
+        assert!(n.valid());
+        assert_eq!(n.host_ip().to_string(), "172.29.100.1");
+        assert_eq!(n.guest_ip().to_string(), "172.29.100.2");
+        assert_eq!(
+            n.settings()["Ipams"][0]["Subnets"][0]["IpAddressPrefix"],
+            n.subnet
+        );
+        assert_eq!(
+            n.endpoint()["IpConfigurations"][0]["IpAddress"],
+            "172.29.100.2"
+        );
+        assert_eq!(n.endpoint()["Routes"][0]["NextHop"], "172.29.100.1");
+        for invalid in [
+            "8.8.8.0/24",
+            "172.29.100.1/24",
+            "172.29.100.0/28",
+            "0.0.0.0/0",
+        ] {
+            n.subnet = invalid.into();
+            assert!(!n.valid());
+        }
+    }
+    #[test]
     fn dedicated_network_and_endpoint() {
         let n = Network {
             network_id: "network".into(),
@@ -700,6 +804,7 @@ mod tests {
             name: "OpenVMLite-test".into(),
             internet: false,
             hns_nat: false,
+            subnet: legacy_subnet(),
         };
         assert_eq!(n.settings()["Type"], "Internal");
         assert_eq!(

@@ -60,6 +60,7 @@ enum Action {
         #[arg(long)]
         /// Defaults to debian12.vhdx next to the executable.
         image: Option<PathBuf>,
+        /// Maximum guest RAM in MiB, demand-committed (256–2048).
         #[arg(long, default_value_t = 512)]
         memory: u32,
         /// Enable Internet NAT (default; retained for backward compatibility).
@@ -71,6 +72,9 @@ enum Action {
         /// Experimental NAT managed by HNS instead of NetNat CIM.
         #[arg(long, conflicts_with_all = ["offline", "console_only"])]
         hns_nat: bool,
+        /// Require standalone WinNAT, without automatic HNS NAT fallback.
+        #[arg(long, conflicts_with_all = ["offline", "console_only", "hns_nat"])]
+        win_nat: bool,
         // Accept old automation flags silently; all new VMs now save credentials.
         #[arg(long, hide = true)]
         serial_login: bool,
@@ -176,7 +180,9 @@ struct Mount {
     target: String,
     share: String,
 }
-use hcs::network::{GUEST, HOST};
+use hcs::network::Network;
+#[cfg(test)]
+use hcs::network::GUEST;
 fn normal_path(path: &Path) -> Result<PathBuf> {
     let full = fs::canonicalize(path)?;
     let text = full.to_str().context("path is not Unicode")?;
@@ -263,7 +269,8 @@ fn ssh(home: &Path) -> Command {
     c
 }
 fn remote(home: &Path, command: &str) -> Result<()> {
-    checked(ssh(home).arg(format!("developer@{GUEST}")).arg(command))
+    let guest = state(home)?.network.guest_ip();
+    checked(ssh(home).arg(format!("developer@{guest}")).arg(command))
 }
 fn ready(home: &Path) -> Result<()> {
     let s = state(home)?;
@@ -274,12 +281,13 @@ fn ready(home: &Path) -> Result<()> {
     wait_ready(home)
 }
 fn wait_ready(home: &Path) -> Result<()> {
+    let guest = state(home)?.network.guest_ip();
     eprintln!("Waiting for authenticated SSH and cloud-init...");
     // Initial provisioning may install staged Debian packages on slow hosts.
     let until = Instant::now() + Duration::from_secs(720);
     loop {
         let status = ssh(home)
-            .arg(format!("developer@{GUEST}"))
+            .arg(format!("developer@{guest}"))
             .arg("if systemctl is-failed --quiet codesandbox-firstboot.service || systemctl is-failed --quiet cloud-final.service; then exit 42; fi; test -f /var/lib/cloud/instance/boot-finished && test -f /var/lib/codesandbox/packages-ready && test -d /workspace && command -v git >/dev/null && test -x /sbin/mount.cifs")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -320,7 +328,12 @@ fn pubkey(path: &Path) -> Result<String> {
 // Called only after the state directory has been restricted by init.
 // CreateNew refuses existing files, including existing symlinks. The password
 // is never passed through an external process or printed by init.
-fn write_serial_account(home: &Path, password: &str, console_only: bool) -> Result<()> {
+fn write_serial_account(
+    home: &Path,
+    password: &str,
+    console_only: bool,
+    network: &Network,
+) -> Result<()> {
     if password.len() != 32
         || !password
             .bytes()
@@ -339,7 +352,7 @@ fn write_serial_account(home: &Path, password: &str, console_only: bool) -> Resu
     writeln!(file, "SSH password authentication: disabled")?;
     writeln!(file, "VM home: {}", home.display())?;
     if !console_only {
-        writeln!(file, "SSH: developer@{GUEST}:22")?;
+        writeln!(file, "SSH: developer@{}:22", network.guest_ip())?;
         writeln!(
             file,
             "SSH private key path: {}",
@@ -362,6 +375,7 @@ fn init(
     internet: bool,
     hns_nat: bool,
     console_only: bool,
+    win_nat: bool,
 ) -> Result<()> {
     if !cfg!(windows) {
         bail!("init requires Windows");
@@ -384,10 +398,13 @@ fn init(
         bail!("Debian VHDX not found: {}", image.display());
     }
     // Fail before generating keys, touching state or copying the guest disk.
-    host::preflight(memory)?;
+    host::preflight_deferred(memory)?;
     hcs::check()?;
     let (name, mut network) = runtime::identity(internet)?;
     network.hns_nat = hns_nat;
+    if !console_only {
+        host::allocate_network(&mut network, !win_nat)?;
+    }
     let s = State {
         name,
         memory,
@@ -423,10 +440,13 @@ fn init(
     keygen(&home.join("host_ed25519"))?;
     let client = pubkey(&home.join("id_ed25519.pub"))?;
     let server = pubkey(&home.join("host_ed25519.pub"))?;
-    fs::write(home.join("known_hosts"), format!("{GUEST} {server}\n"))?;
+    fs::write(
+        home.join("known_hosts"),
+        format!("{} {server}\n", s.network.guest_ip()),
+    )?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
     let user_data = guest_user_data(&client, &server, &private, Some(&password))?;
-    let net = guest_network_config(internet, console_only);
+    let net = guest_network_config(&s.network, console_only);
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
     fs::copy(image, &disk)?;
@@ -439,9 +459,9 @@ fn init(
         )?,
     )?;
     fs::remove_file(home.join("host_ed25519"))?;
-    write_serial_account(&home, &password, console_only)?;
+    write_serial_account(&home, &password, console_only, &s.network)?;
     save(&home, &s)?;
-    println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if hns_nat {"experimental HNS NAT"} else if internet {"Internet NAT enabled"} else {"private network only"});
+    println!("Initialized HCS sandbox ({}). Run open-vm-lite start --boot-timeout 90, then open-vm-lite shell.", if console_only {"console-only"} else if s.network.hns_nat {"experimental HNS NAT"} else if internet {"Internet NAT enabled"} else {"private network only"});
     println!(
         "Local serial credentials saved to {}",
         home.join("account.txt").display()
@@ -453,11 +473,28 @@ fn internet_default(offline: bool, console_only: bool) -> bool {
     !offline && !console_only
 }
 
-fn guest_network_config(internet: bool, console_only: bool) -> String {
+fn guest_network_config(network: &Network, console_only: bool) -> String {
     if console_only {
         return "version: 2\nethernets: {}\n".into();
     }
-    format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{GUEST}/24']\n{}", if internet { "    routes:\n      - to: default\n        via: 192.168.230.1\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n" } else { "" })
+    let route = if network.internet {
+        format!("    routes:\n      - to: default\n        via: {}\n    nameservers:\n      addresses: [1.1.1.1, 9.9.9.9]\n",network.host_ip())
+    } else {
+        String::new()
+    };
+    format!("version: 2\nethernets:\n  sandbox:\n    match:\n      macaddress: '00:15:5d:7a:23:02'\n    dhcp4: false\n    dhcp6: false\n    addresses: ['{}/24']\n{route}",network.guest_ip())
+}
+
+fn guest_internet_script(network: &Network) -> String {
+    include_str!("../guest/enable-internet.sh")
+        .replace(
+            "gateway=192.168.230.1",
+            &format!("gateway={}", network.host_ip()),
+        )
+        .replace(
+            "address=192.168.230.2/24",
+            &format!("address={}/24", network.guest_ip()),
+        )
 }
 
 // Existing initialized disks keep their original seed and instance identity.
@@ -519,8 +556,8 @@ fn enable_internet(home: &Path, hns_nat: bool) -> Result<()> {
     save(home, &s)?;
     runtime::net_host("network_host", &s)
         .context("Host NAT setup failed; retry internet after resolving the host error")?;
-    let script = include_str!("../guest/enable-internet.sh");
-    remote(home, &guest_script_command(script))
+    let script = guest_internet_script(&s.network);
+    remote(home, &guest_script_command(&script))
         .context("Host NAT enabled; guest network migration failed. Retry internet; VHDX and SSH keys are preserved")?;
     println!("Internet enabled. Test with: open-vm-lite exec curl -I --max-time 20 https://update.code.visualstudio.com/");
     Ok(())
@@ -631,14 +668,14 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
         "sudo mkdir -p -- {} && ! mountpoint -q -- {} && sudo mount -t cifs {} {} -o {}",
         quote(&target),
         quote(&target),
-        quote(&format!("//{HOST}/{share}")),
+        quote(&format!("//{}/{share}", s.network.host_ip())),
         quote(&target),
         quote(&options)
     );
     let result = checked(
         ssh(home)
             .arg("-tt")
-            .arg(format!("developer@{GUEST}"))
+            .arg(format!("developer@{}", s.network.guest_ip()))
             .arg(command),
     );
     if let Err(e) = result {
@@ -669,7 +706,13 @@ fn code(
     if status {
         println!(
             "{}",
-            serde_json::to_string_pretty(&vscode::status(&config, &home, alias, &s.name)?)?
+            serde_json::to_string_pretty(&vscode::status(
+                &config,
+                &home,
+                alias,
+                &s.name,
+                &s.network.guest_ip().to_string()
+            )?)?
         );
         return Ok(());
     }
@@ -683,7 +726,14 @@ fn code(
             }
         }
     }
-    let changed = vscode::update(&config, &home, alias, &s.name, unregister)?;
+    let changed = vscode::update(
+        &config,
+        &home,
+        alias,
+        &s.name,
+        unregister,
+        &s.network.guest_ip().to_string(),
+    )?;
     if unregister {
         println!(
             "SSH registration {}: {alias} ({})",
@@ -704,7 +754,15 @@ fn code(
     println!("VS Code Remote Explorer > SSH: refresh and select {alias}. Start the VM separately if stopped.");
     println!("If remote.SSH.configFile was customized, set it to this file or reset it for the default config.");
     println!("For guests without internet, set remote.SSH.localServerDownload to always.");
-    if vscode::status(&config, &home, alias, &s.name)?["includes_present"] == true {
+    if vscode::status(
+        &config,
+        &home,
+        alias,
+        &s.name,
+        &s.network.guest_ip().to_string(),
+    )?["includes_present"]
+        == true
+    {
         eprintln!("SSH config contains Include directives; check ssh -G {alias} for conflicts with included hosts/options.");
     }
     if open {
@@ -749,6 +807,7 @@ fn main() -> Result<()> {
             internet: _,
             offline,
             hns_nat,
+            win_nat,
             serial_login: _,
             save_account: _,
             console_only,
@@ -761,7 +820,15 @@ fn main() -> Result<()> {
                     .context("missing executable directory")?
                     .join("debian12.vhdx"),
             };
-            init(&home, &image, memory, internet, hns_nat, console_only)?;
+            init(
+                &home,
+                &image,
+                memory,
+                internet,
+                hns_nat,
+                console_only,
+                win_nat,
+            )?;
         }
         Action::Start {
             no_wait,
@@ -799,7 +866,14 @@ fn main() -> Result<()> {
         }
         Action::Stats => {
             let s = state(&home)?;
-            println!("{}", serde_json::to_string_pretty(&runtime::status(&s)?)?);
+            let mut status = runtime::status(&s)?;
+            status["ConfiguredMemoryLimitMiB"] = s.memory.into();
+            status["NextStartMemoryPolicy"] = "pagefile-backed deferred commit".into();
+            if !s.console_only {
+                status["ConfiguredSubnet"] = s.network.subnet.clone().into();
+                status["ConfiguredGuestIp"] = s.network.guest_ip().to_string().into();
+            }
+            println!("{}", serde_json::to_string_pretty(&status)?);
         }
         Action::Console {
             seconds,
@@ -829,7 +903,7 @@ fn main() -> Result<()> {
             }
             let status = ssh(&home)
                 .arg("-tt")
-                .arg(format!("developer@{GUEST}"))
+                .arg(format!("developer@{}", s.network.guest_ip()))
                 .arg(if recovery {
                     "cd /workspace 2>/dev/null || cd ~; exec bash -l"
                 } else {
@@ -866,7 +940,7 @@ fn main() -> Result<()> {
                 "ExitOnForwardFailure=yes",
                 "-L",
                 &format!("127.0.0.1:{port}:127.0.0.1:{guest}"),
-                &format!("developer@{GUEST}"),
+                &format!("developer@{}", state(&home)?.network.guest_ip()),
             ]))?;
         }
         Action::Mount {
@@ -902,6 +976,17 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_network(internet: bool) -> Network {
+        Network {
+            network_id: "abcdef12-3456-4789-8123-abcdef123456".into(),
+            endpoint_id: "faa0c1ae-a47c-4ade-bbb3-9c489df14182".into(),
+            name: "OpenVMLite-abcdef12".into(),
+            internet,
+            hns_nat: false,
+            subnet: hcs::network::legacy_subnet(),
+        }
+    }
+
     #[test]
     fn targets() {
         for p in ["/workspace", "/workspace/src", "/mnt/data"] {
@@ -1041,7 +1126,7 @@ mod tests {
                 panic!("init expected")
             };
             assert_eq!(internet_default(offline, console_only), expected);
-            let net = guest_network_config(expected, console_only);
+            let net = guest_network_config(&test_network(expected), console_only);
             assert_eq!(net.contains("via: 192.168.230.1"), expected);
             assert_eq!(net.contains("nameservers:"), expected);
             assert_eq!(net.contains(GUEST), !console_only);
@@ -1057,6 +1142,21 @@ mod tests {
         assert!(
             Cli::try_parse_from(["open-vm-lite", "init", "--hns-nat", "--console-only"]).is_err()
         );
+    }
+    #[test]
+    fn dynamic_guest_seed_uses_allocated_addresses() {
+        let mut n = test_network(true);
+        n.subnet = "172.29.100.0/24".into();
+        let config = guest_network_config(&n, false);
+        assert!(config.contains("172.29.100.2/24"));
+        assert!(config.contains("via: 172.29.100.1"));
+        assert!(!config.contains("192.168.230"));
+        let script = guest_internet_script(&n);
+        assert!(script.contains("gateway=172.29.100.1"));
+        assert!(script.contains("address=172.29.100.2/24"));
+        assert!(!script.contains("192.168.230"));
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--win-nat"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "init", "--win-nat", "--hns-nat"]).is_err());
     }
     #[test]
     fn account_file_creation_and_legacy_cli_compatibility() {
@@ -1089,17 +1189,17 @@ mod tests {
         ));
         fs::create_dir(&home).unwrap();
         let password = "A".repeat(32);
-        assert!(write_serial_account(&home, "invalid", false).is_err());
+        assert!(write_serial_account(&home, "invalid", false, &test_network(true)).is_err());
         assert!(!home.join("account.txt").exists());
-        write_serial_account(&home, &password, false).unwrap();
+        write_serial_account(&home, &password, false, &test_network(true)).unwrap();
         let saved = fs::read_to_string(home.join("account.txt")).unwrap();
         assert!(saved.contains(&format!("Serial password: {password}")));
         assert!(saved.contains("SSH password authentication: disabled"));
         assert!(saved.contains("SSH: developer@192.168.230.2:22"));
-        assert!(write_serial_account(&home, &"B".repeat(32), false).is_err());
+        assert!(write_serial_account(&home, &"B".repeat(32), false, &test_network(true)).is_err());
         assert_eq!(fs::read_to_string(home.join("account.txt")).unwrap(), saved);
         fs::remove_file(home.join("account.txt")).unwrap();
-        write_serial_account(&home, &password, true).unwrap();
+        write_serial_account(&home, &password, true, &test_network(true)).unwrap();
         let console = fs::read_to_string(home.join("account.txt")).unwrap();
         assert!(!console.contains("SSH private key path:"));
         assert!(!console.contains("SSH: developer@"));

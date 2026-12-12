@@ -49,6 +49,11 @@ pub fn schema(memory: u32, image: Option<&Path>) -> Result<Value> {
     Ok(vm)
 }
 
+/// Pagefile-backed, demand-committed guest RAM with a fixed guest-visible cap.
+fn deferred_memory(memory: u32) -> Value {
+    json!({"SizeInMB":memory,"AllowOvercommit":true,"EnableDeferredCommit":true})
+}
+
 pub fn persistent_schema(
     memory: u32,
     disk: &Path,
@@ -57,6 +62,7 @@ pub fn persistent_schema(
     network: Option<&network::Network>,
 ) -> Result<Value> {
     let mut v = schema(memory, Some(disk))?;
+    v["VirtualMachine"]["ComputeTopology"]["Memory"] = deferred_memory(memory);
     v["Owner"] = format!("OpenVMLite:{id}").into();
     v["ShouldTerminateOnLastHandleClosed"] = false.into();
     v["VirtualMachine"]["Devices"]["Scsi"]["Primary disk"]["Attachments"]["1"] = json!({"Type":"Iso","Path":seed.to_str().ok_or_else(||anyhow::anyhow!("seed path is not Unicode"))?,"ReadOnly":true});
@@ -102,6 +108,9 @@ pub(super) fn diagnostic_profiles(
 ) -> Result<Vec<(&'static str, Value)>> {
     let base = schema(memory, Some(disk))?;
     let mut profiles = vec![("baseline", base.clone())];
+    let mut deferred = base.clone();
+    deferred["VirtualMachine"]["ComputeTopology"]["Memory"] = deferred_memory(memory);
+    profiles.push(("deferred_memory", deferred));
     let mut serial = base.clone();
     console::configure(&mut serial, &format!(r"\\.\pipe\{id}-COM1"));
     profiles.push(("serial", serial));
@@ -147,6 +156,7 @@ pub fn schema_example(console_only: bool) -> Result<Value> {
         name: "OpenVMLite-example".into(),
         internet: false,
         hns_nat: false,
+        subnet: crate::hcs::network::legacy_subnet(),
     };
     Ok(
         json!({"vm":persistent_schema(512,Path::new("linux.vhdx"),Path::new("seed.iso"),"OpenVMLite-example",(!console_only).then_some(&n))?,
@@ -201,6 +211,27 @@ pub fn check() -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn persistent_memory_is_demand_committed_with_requested_cap() {
+        let v = persistent_schema(
+            1024,
+            Path::new("linux.vhdx"),
+            Path::new("seed.iso"),
+            "test",
+            None,
+        )
+        .unwrap();
+        let memory = &v["VirtualMachine"]["ComputeTopology"]["Memory"];
+        assert_eq!(memory["SizeInMB"], 1024);
+        assert_eq!(memory["AllowOvercommit"], true);
+        assert_eq!(memory["EnableDeferredCommit"], true);
+        assert!(memory.get("Backing").is_none());
+        assert_eq!(
+            schema(256, None).unwrap()["VirtualMachine"]["ComputeTopology"]["Memory"]["Backing"],
+            "Physical"
+        );
+    }
+
     #[test]
     fn empty_schema_is_legacy_and_ephemeral() {
         let v = schema(256, None).unwrap();

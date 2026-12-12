@@ -101,6 +101,11 @@ jobs:
             throw "Invalid HCS serial console schema"
           }
           $persistent = & $exe hcs-schema | ConvertFrom-Json
+          $memory = $persistent.vm.VirtualMachine.ComputeTopology.Memory
+          if ($memory.SizeInMB -ne 512 -or -not $memory.AllowOvercommit -or -not $memory.EnableDeferredCommit) {
+            throw "Invalid demand-committed memory policy"
+          }
+
           if ($LASTEXITCODE -ne 0 -or $persistent.vm.ShouldTerminateOnLastHandleClosed -or $persistent.vm.VirtualMachine.Devices.Scsi.'Primary disk'.Attachments.'1'.Type -ne 'Iso' -or $persistent.network.Type -ne 'Internal') {
             throw "Invalid persistent VM or HCN schema"
           }

@@ -84,7 +84,7 @@ fn ipv4(addr: &SOCKADDR_INET) -> Result<Ipv4Addr> {
     ))
 }
 
-pub fn assert_routes(adapter: Option<&Adapter>) -> Result<()> {
+pub fn routes() -> Result<Vec<(Ipv4Addr, u8, u32)>> {
     let mut table = ptr::null_mut();
     check(
         unsafe { GetIpForwardTable2(AF_INET, &mut table) },
@@ -100,21 +100,62 @@ pub fn assert_routes(adapter: Option<&Adapter>) -> Result<()> {
             (*table).NumEntries as usize,
         )
     };
+    rows.iter()
+        .map(|row| {
+            Ok((
+                ipv4(&row.DestinationPrefix.Prefix)?,
+                row.DestinationPrefix.PrefixLength,
+                row.InterfaceIndex,
+            ))
+        })
+        .collect()
+}
+
+/// Also inspect assigned addresses, including interfaces without an active route.
+pub fn occupied_prefixes() -> Result<Vec<(Ipv4Addr, u8, u32)>> {
+    let mut prefixes = routes()?;
+    let mut table = ptr::null_mut();
+    check(
+        unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) },
+        "GetUnicastIpAddressTable",
+    )?;
+    if table.is_null() {
+        bail!("Missing address table");
+    }
+    let _guard = Table(table.cast());
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+            (*table).NumEntries as usize,
+        )
+    };
     for row in rows {
-        let prefix = ipv4(&row.DestinationPrefix.Prefix)?;
-        if super::route_conflicts(
-            prefix,
-            row.DestinationPrefix.PrefixLength,
-            row.InterfaceIndex,
-            adapter.map(|a| a.index),
-        )? {
-            bail!("Sandbox subnet overlaps existing route {prefix}/{} on interface {}. Refusing to change it.",row.DestinationPrefix.PrefixLength,row.InterfaceIndex);
+        let address = ipv4(&row.Address)?;
+        if !address.is_unspecified() {
+            prefixes.push((
+                address,
+                if row.OnLinkPrefixLength == 0 {
+                    32
+                } else {
+                    row.OnLinkPrefixLength
+                },
+                row.InterfaceIndex,
+            ));
+        }
+    }
+    Ok(prefixes)
+}
+
+pub fn assert_routes(n: &crate::hcs::network::Network, adapter: Option<&Adapter>) -> Result<()> {
+    for (prefix, length, index) in occupied_prefixes()? {
+        if super::route_conflicts(n.base(), prefix, length, index, adapter.map(|a| a.index))? {
+            bail!("Sandbox subnet {} overlaps existing route/address {prefix}/{length} on interface {index}. Refusing to change it.",n.subnet);
         }
     }
     Ok(())
 }
 
-fn gateway(adapter: &Adapter) -> Result<Option<MIB_UNICASTIPADDRESS_ROW>> {
+fn gateway(adapter: &Adapter, host: Ipv4Addr) -> Result<Option<MIB_UNICASTIPADDRESS_ROW>> {
     let mut table = ptr::null_mut();
     check(
         unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) },
@@ -132,7 +173,7 @@ fn gateway(adapter: &Adapter) -> Result<Option<MIB_UNICASTIPADDRESS_ROW>> {
     };
     let mut found = None;
     for row in rows {
-        if ipv4(&row.Address)? != Ipv4Addr::new(192, 168, 230, 1) {
+        if ipv4(&row.Address)? != host {
             continue;
         }
         if row.InterfaceIndex != adapter.index || row.OnLinkPrefixLength != 24 || found.is_some() {
@@ -143,8 +184,9 @@ fn gateway(adapter: &Adapter) -> Result<Option<MIB_UNICASTIPADDRESS_ROW>> {
     Ok(found)
 }
 
-pub fn ensure_gateway(adapter: &Adapter, hns_nat: bool) -> Result<()> {
-    if gateway(adapter)?.is_none() && !hns_nat {
+pub fn ensure_gateway(adapter: &Adapter, n: &crate::hcs::network::Network) -> Result<()> {
+    let host = n.host_ip();
+    if gateway(adapter, host)?.is_none() && !n.hns_nat {
         let mut row = MIB_UNICASTIPADDRESS_ROW::default();
         unsafe { InitializeUnicastIpAddressEntry(&mut row) };
         row.InterfaceLuid = adapter.luid;
@@ -153,7 +195,7 @@ pub fn ensure_gateway(adapter: &Adapter, hns_nat: bool) -> Result<()> {
                 sin_family: AF_INET,
                 sin_addr: IN_ADDR {
                     S_un: IN_ADDR_0 {
-                        S_addr: u32::from_ne_bytes([192, 168, 230, 1]),
+                        S_addr: u32::from_ne_bytes(host.octets()),
                     },
                 },
                 ..Default::default()
@@ -170,7 +212,7 @@ pub fn ensure_gateway(adapter: &Adapter, hns_nat: bool) -> Result<()> {
         )?;
     }
     for _ in 0..40 {
-        if let Some(row) = gateway(adapter)? {
+        if let Some(row) = gateway(adapter, host)? {
             if row.DadState == IpDadStatePreferred {
                 return Ok(());
             }
@@ -180,7 +222,7 @@ pub fn ensure_gateway(adapter: &Adapter, hns_nat: bool) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
-    bail!("No usable 192.168.230.1/24 gateway on verified interface; HNS NAT addresses are never changed manually")
+    bail!("No usable {host}/24 gateway on verified interface; HNS NAT addresses are never changed manually")
 }
 
 #[cfg(test)]

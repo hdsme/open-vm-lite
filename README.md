@@ -71,7 +71,7 @@ flowchart TB
         CLI --> SSH
     end
     subgraph Guest["Debian 12 VM — 1 vCPU, 256–2048 MiB"]
-        NIC["Static NIC: 192.168.230.2"]
+        NIC["Static NIC: allocated private guest IPv4"]
         S["OpenSSH Server"]
         Cloud["cloud-init / NoCloud"]
         Disk["Persistent linux.vhdx (ext4)"]
@@ -97,7 +97,7 @@ flowchart TB
 | --- | --- |
 | Hypervisor | Windows hypervisor, activated by VirtualMachinePlatform where supported |
 | VM lifecycle | HCS 2.1 JSON configuration, native API handles and asynchronous operation completion [1–3] |
-| Virtual hardware | UEFI, SCSI boot VHDX, read-only seed ISO, one virtual CPU, fixed memory, optional COM1 |
+| Virtual hardware | UEFI, SCSI boot VHDX, read-only seed ISO, one virtual CPU, capped demand-committed RAM, optional COM1 |
 | Networking | HCN 2.0 Internal network and verified endpoint, static IPv4, WinNAT [4–6] |
 | Guest | Debian 12 (Bookworm), amd64 generic kernel with Hyper-V drivers [8] |
 | Provisioning | ISO9660/Joliet CIDATA volume, cloud-init NoCloud, systemd, local dpkg archives [9] |
@@ -132,7 +132,7 @@ No comparative RAM, startup-time or performance advantage is claimed without a c
 | Permissions | Elevated PowerShell for HCS lifecycle, HCN/WinNAT and SMB setup |
 | Guest RAM | 256–2048 MiB; default 512 MiB |
 | Guest vCPU | Fixed at 1 |
-| Available host RAM | At least configured guest RAM + 1152 MiB at creation/start |
+| Available host RAM | At least min(configured cap, 512 MiB) + 1152 MiB at creation/start; available Windows commit capacity must cover cap + 1152 MiB |
 | Storage | Space for the base VHDX, per-sandbox copy, guest writes and development tools |
 | Editor | Compatible VS Code client and Microsoft Remote - SSH extension (optional) |
 
@@ -179,7 +179,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1
 
 The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and registers the Remote SSH alias. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. Every new `init` automatically enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. Use the matching updated executable with automatic account.txt creation. An existing VM without account.txt is reused without resetting or reissuing the old password.
 
-For LTSC 2019, first test private networking with `-Network Offline`. To opt into experimental HNS NAT use `-Network HnsNat` on a fresh sandbox, or after gracefully stopping the existing offline VM. Default Auto reuses the existing backend and selects WinNAT for a fresh VM. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. Full LTSC network runtime remains unverified.
+For LTSC 2019, first test private networking with `-Network Offline`. To opt into experimental HNS NAT use `-Network HnsNat` on a fresh sandbox, or after gracefully stopping the existing offline VM. Default Auto reuses an existing backend. For a new VM, it prefers WinNAT and tries experimental HNS NAT only for the known NetNat provider-load HRESULT 0x80041013. Explicit -Network WinNat disables fallback. Other errors fail closed; there is no silent offline fallback. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. Full LTSC network runtime remains unverified.
 
 ### 1. Verify the host
 
@@ -250,22 +250,31 @@ Use `exit` to leave the SSH shell without stopping the VM.
 
 Both retain the disk and keys. Stop gracefully shuts down the guest and removes session-only SMB shares. Down additionally removes the owned NAT and HCN network/endpoint. Force is an explicit emergency option that may lose unsaved data.
 
+## Memory allocation
+
+`init --memory 1024` sets the maximum guest-visible RAM to 1024 MiB, not a request to pin 1 GiB of physical host RAM at startup. Persistent VM creation now uses HCS schema 2.1 with AllowOvercommit and EnableDeferredCommit. Pages are backed by Windows virtual memory and charged on access. The host preflight reserves 1152 MiB plus an estimated boot budget of min(cap, 512 MiB), and separately checks available Windows commit capacity for the full cap plus reserve. This is a conservative admission heuristic, not a guaranteed working-set size.
+
+This is demand-committed backing, not Hyper-V Dynamic Memory ballooning or WSL autoMemoryReclaim. The guest may touch all configured pages, host virtualization overhead is additional, and physical RAM can remain resident after Linux frees memory. Pagefile pressure can reduce performance. Do not disable the pagefile. Existing running VMs keep their current backing until stopped and recreated by start. The diagnostic hcs-probe retains its known physical-memory baseline; hcs-diagnose includes a separate deferred-memory profile. No unsupported-memory fallback is silent. Real Windows 1809/22H2 runtime and idle/load/release measurements remain required.
+
+References: [HCS memory schema](https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference) and [HCN network enumeration](https://learn.microsoft.com/en-us/virtualization/api/hcn/reference/hcnenumeratenetworks).
+
 ## Networking and Internet
 
 | Setting | Value |
 | --- | --- |
 | HCN network type | Internal |
-| Subnet | 192.168.230.0/24 |
-| Windows management IP / gateway | 192.168.230.1 |
-| Debian guest IP | 192.168.230.2 |
+| Subnet | Automatically selected private /24; persisted in state.json |
+| Windows management IP / gateway | Allocated subnet + 1 |
+| Debian guest IP | Allocated subnet + 2 |
 | Guest MAC | 00:15:5D:7A:23:02 |
 | DNS | 1.1.1.1, 9.9.9.9 |
 | SSH | TCP 22 |
-| Default Internet | Enabled (IPv4 WinNAT) |
+| Default Internet | Enabled (prefer WinNAT; known provider-load error can select experimental HNS NAT) |
 
 | Initialization option | Behavior |
 | --- | --- |
-| `init` | Internal network and outbound Internet |
+| `init` | Automatic subnet and NAT backend, outbound Internet |
+| `init --win-nat` | Require standalone WinNAT, no HNS fallback |
 | `init --internet` | Same as default; retained for compatibility |
 | `init --offline` | Private SSH network without configured NAT/default route |
 | `init --hns-nat` | Experimental HCN NAT network managed by HNS, not standalone NetNat CIM |
@@ -273,7 +282,7 @@ Both retain the disk and keys. Stop gracefully shuts down the guest and removes 
 
 WinNAT provides outbound access through the host connection [6]. Open VM Lite does not impose an application-level domain allowlist or outbound port filter. It does not automatically inherit host HTTP proxies, private DNS or all VPN policies. Host firewalls and network policies still apply. No inbound Internet port is published automatically. IPv6 Internet access is not configured.
 
-One networked sandbox can be active at a time with the current fixed subnet. Overlapping LAN/VPN routes and foreign WinNAT configurations are refused. Even offline mode is not a hardened network isolation boundary for hostile guests.
+New sandboxes prefer the legacy 192.168.230.0/24 only when it is free. Otherwise the allocator scans private /24 candidates within 172.16/12, 192.168/16 and 10/8, avoiding host routes, assigned addresses, HCN subnets and, for Internet-enabled guests, readable standalone NAT prefixes. The private subnet is not the host LAN subnet; it is persisted once at init. The seed, HCN endpoint, known_hosts, SSH config and firewall use the allocated addresses. Old state files without a subnet retain 192.168.230.0/24. Existing disks are never automatically readdressed. Start rechecks host conflicts and refuses to change foreign networking. Selection is not an exclusive reservation before start, so concurrent init/start is unsupported. Windows may still allow only one standalone NAT; foreign NAT/ICS configurations remain refused. Multiple simultaneous Internet-enabled sandboxes are not promised. Even offline mode is not a hardened network isolation boundary for hostile guests.
 
 ### Enable Internet for an existing offline sandbox
 
@@ -312,7 +321,7 @@ If private networking works, test the explicit experimental HNS-managed NAT back
 .\open-vm-lite.exe exec curl -I --max-time 20 https://github.com/
 ```
 
-For a fresh sandbox use init --hns-nat instead. The migration replaces only the recorded offline HCN network/endpoint, preserves the VHDX, seed and SSH keys, and persists the chosen backend. It requires a stopped VM and no session mounts. If experimental startup fails while the VM is stopped, the CLI attempts verified cleanup and restores the previous offline mode; a running VM or uncertain cleanup requires inspection. Switching an existing standalone WinNAT-enabled sandbox is not supported. HNS creates a NAT-type network and its gateway; Open VM Lite requires the expected gateway and never readdresses an HNS NAT adapter or creates a standalone NAT for this mode. The known CIM provider-load error is tolerated only in this explicit mode. Foreign HNS NAT/ICS networks and overlapping host routes remain blocked; if CIM is unavailable, independent standalone NAT instances cannot be enumerated. Test only on a host without other NAT workloads. Neither the HNS NAT path nor the legacy metadata fallback is confirmed on LTSC 2019 until real Windows retesting succeeds. Do not copy DLLs, reset WMI, or enable full Hyper-V to work around the provider error.
+For a fresh sandbox use init --hns-nat instead. The migration replaces only the recorded offline HCN network/endpoint, preserves the VHDX, seed and SSH keys, and persists the chosen backend. It requires a stopped VM and no session mounts. If experimental startup fails while the VM is stopped, the CLI attempts verified cleanup and restores the previous offline mode; a running VM or uncertain cleanup requires inspection. Switching an existing standalone WinNAT-enabled sandbox is not supported. HNS creates a NAT-type network and its gateway; Open VM Lite requires the expected gateway and never readdresses an HNS NAT adapter or creates a standalone NAT for this mode. The known CIM provider-load error is tolerated in HNS mode, which can be chosen automatically during new init or explicitly selected with --hns-nat. Foreign HNS NAT/ICS networks and overlapping host routes remain blocked; if CIM is unavailable, independent standalone NAT instances cannot be enumerated. Test only on a host without other NAT workloads. Neither the HNS NAT path nor the legacy metadata fallback is confirmed on LTSC 2019 until real Windows retesting succeeds. Do not copy DLLs, reset WMI, or enable full Hyper-V to work around the provider error.
 
 ### Forward development ports
 
@@ -493,7 +502,7 @@ Do not use this procedure to delete the original VHDX or unrelated Windows netwo
 - Trust the downloaded guest image, executable and code executed within the guest. A VM boundary alone is not a guarantee of containment; this project is not an audited security sandbox.
 - Internet access is on by default; use offline/console-only modes for restricted workflows. The guest can potentially reach host/LAN services subject to routing and host policy.
 - No inbound Internet publishing by default. SSH forwarding binds to loopback; SMB sharing is explicit and scoped.
-- Fixed subnet, static IPv4, fixed one vCPU and 256–2048 MiB RAM; no concurrent networked VMs, live resize, disk quota, snapshots or idle shutdown.
+- Automatically allocated private subnet, static guest IPv4, one vCPU and a 256–2048 MiB RAM cap. No guaranteed concurrent Internet-enabled VMs, live resize, disk quota, snapshots or idle shutdown.
 - Do not run lifecycle commands concurrently. Do not manually reset HNS or remove foreign WinNAT instances.
 - HCS/HCN and guest compatibility vary by OS build; LTSC 2019 is not yet certified. Windows support/security lifecycle and editor compatibility must be evaluated separately.
 
@@ -528,7 +537,8 @@ Earlier Windows 19045 logs isolated unsupported legacy CPU scheduling and reused
 Get-NetNat
 Get-NetAdapter -IncludeHidden
 Get-NetRoute -AddressFamily IPv4
-Test-NetConnection 192.168.230.2 -Port 22
+$info = .\open-vm-lite.exe --home $vmHome network-info | ConvertFrom-Json
+Test-NetConnection $info.guest_ip -Port 22
 ssh open-vm-lite ip -4 route
 ssh open-vm-lite getent ahostsv4 github.com
 ssh open-vm-lite curl -I --max-time 20 https://github.com/
@@ -659,7 +669,7 @@ From the extracted portable distribution, run elevated with a verified base imag
 .\smoke-hcs.ps1 -Exe .\open-vm-lite.exe -Image .\debian12.vhdx -Memory 512
 ```
 
-Stop/down any other networked sandbox first to free the fixed subnet. The test creates an unused state directory, checks boot, SSH, cloud-init schema, package audit, guest tools, default Internet, persistence across stop/start, disposable SSH config registration/authentication/removal and teardown. It retains test state and attempts graceful cleanup. Use -Offline for SSH-only testing or -InternetMigration for upgrading an offline sandbox. Local console credentials are always saved automatically; -SerialLogin is retained only for old smoke-test callers. Add -HnsNat for the explicit experimental HNS-managed NAT path (also supported with -InternetMigration). It does not verify the VS Code UI or SMB mount.
+Stop/down any other Internet-enabled sandbox first to avoid the Windows NAT restriction. The test creates an unused state directory, checks boot, SSH, cloud-init schema, package audit, guest tools, default Internet, persistence across stop/start, disposable SSH config registration/authentication/removal and teardown. It retains test state and attempts graceful cleanup. Use -Offline for SSH-only testing or -InternetMigration for upgrading an offline sandbox. Local console credentials are always saved automatically; -SerialLogin is retained only for old smoke-test callers. Add -HnsNat for the explicit experimental HNS-managed NAT path (also supported with -InternetMigration). It does not verify the VS Code UI or SMB mount.
 
 ### Release workflow
 

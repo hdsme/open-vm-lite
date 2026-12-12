@@ -90,11 +90,10 @@ if ($existing) {
         throw "Unsupported existing network change: $oldMode -> $Network. Use a separate HomePath."
     }
 } else {
-    if ($Network -eq 'Auto') { $Network = 'WinNat' }
     $Image = (Resolve-Path -LiteralPath $Image -ErrorAction Stop).Path
     if (-not (Test-Path -LiteralPath $Image -PathType Leaf)) { throw 'Guest VHDX not found.' }
 }
-Write-Host "VM home: $script:vmHome | Memory: $Memory MiB | Network: $Network"
+Write-Host "VM home: $script:vmHome | Maximum memory: $Memory MiB | Network: $Network"
 if ($Network -eq 'HnsNat') {
     Write-Warning 'Experimental HNS NAT. Use only on a host without other NAT workloads; this is not yet verified on LTSC 2019.'
 }
@@ -130,16 +129,20 @@ Invoke-VM -Arguments @('hcs-check')
 if (-not $existing) {
     # Current CLI saves account.txt automatically on every fresh init.
     $initHelp = (Invoke-VM -Arguments @('init','--help') | Out-String)
-    if ($initHelp -notmatch 'automatically saves serial credentials to account.txt') {
+    if ($initHelp -notmatch 'automatically saves serial credentials to account.txt' -or $initHelp -notmatch '--win-nat') {
         throw 'Use the matching updated open-vm-lite.exe with automatic account.txt creation.'
     }
     $initArgs = @('init','--image',$Image,'--memory',"$Memory")
     switch ($Network) {
+        'WinNat' { $initArgs += '--win-nat' }
         'Offline' { $initArgs += '--offline' }
         'HnsNat' { $initArgs += '--hns-nat' }
         'ConsoleOnly' { $initArgs += '--console-only' }
     }
     Invoke-VM -Arguments $initArgs
+    $state = Read-VMState
+    $Network = Get-VMMode $state
+    Write-Host "Selected network: $Network | Subnet: $($state.network.subnet)"
     if (-not (Test-Path -LiteralPath $accountPath -PathType Leaf)) {
         throw 'Init completed without account.txt; state retained for inspection.'
     }

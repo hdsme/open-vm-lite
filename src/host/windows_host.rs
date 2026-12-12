@@ -2,7 +2,7 @@
 //! through PowerShell; HNS and IP management use Windows APIs directly.
 use super::wmi::{self, property, Apartment, Variant, Wmi};
 use super::{ip, legacy, system, validate_nats, validate_share, Nat};
-use crate::hcs::network::{Network, GUEST, HOST, SUBNET};
+use crate::hcs::network::Network;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -148,7 +148,7 @@ fn check_winnat(n: &Network, create: bool) -> Result<()> {
             "MSFT_NetNat",
             &[
                 ("Name", Variant::text(&n.name)),
-                ("InternalIPInterfaceAddressPrefix", Variant::text(SUBNET)),
+                ("InternalIPInterfaceAddressPrefix", Variant::text(&n.subnet)),
             ],
         )?;
         let created = read_nats(&wmi)?;
@@ -156,6 +156,61 @@ fn check_winnat(n: &Network, create: bool) -> Result<()> {
             bail!("WinNAT creation did not produce the expected instance");
         }
     }
+    Ok(())
+}
+
+/// Pick a subnet once, before writing the seed or generating SSH keys.
+pub fn allocate_network(n: &mut Network, allow_fallback: bool) -> Result<()> {
+    admin()?;
+    ssh_preflight()?;
+    if system::service_status("hns")? != Some(4) {
+        bail!("Host Network Service is not running.");
+    }
+    let mut occupied: Vec<_> = ip::occupied_prefixes()?
+        .into_iter()
+        .map(|(addr, bits, _)| (addr, bits))
+        .collect();
+    let networks = crate::hcs::network::all_networks()?;
+    occupied.extend(super::network_prefixes(&networks)?);
+    // Include standalone NAT prefixes even when the corresponding NIC is down.
+    if n.internet {
+        let result = (|| -> Result<Vec<Nat>> {
+            let wmi = nat_session()?;
+            read_nats(&wmi)
+        })();
+        match result {
+            Ok(nats) => {
+                for nat in nats {
+                    if let Some(prefix) = super::parse_prefix(&nat.prefix)? {
+                        occupied.push(prefix);
+                    }
+                }
+            }
+            Err(e) if wmi::provider_load_failure(&e) && (n.hns_nat || allow_fallback) => {
+                if !n.hns_nat {
+                    eprintln!("NetNat provider unavailable (0x80041013); trying experimental HNS NAT. Standalone NATs cannot be enumerated.");
+                    n.hns_nat = true;
+                }
+            }
+            Err(e) => return Err(e).context("Enumerate standalone NAT before allocating subnet"),
+        }
+    }
+    let seed = u32::from_str_radix(&n.network_id[..8], 16)?;
+    n.subnet = super::choose_subnet(&occupied, seed)?;
+    network_preflight(n, "")?;
+    eprintln!(
+        "Selected {}: host {}, guest {}, backend {}",
+        n.subnet,
+        n.host_ip(),
+        n.guest_ip(),
+        if n.hns_nat {
+            "HNS NAT"
+        } else if n.internet {
+            "WinNAT"
+        } else {
+            "private offline"
+        }
+    );
     Ok(())
 }
 
@@ -170,7 +225,8 @@ pub fn network_preflight(n: &Network, guid: &str) -> Result<()> {
     } else {
         Some(ip::adapter(guid)?)
     };
-    ip::assert_routes(adapter.as_ref())?;
+    ip::assert_routes(n, adapter.as_ref())?;
+    super::assert_network_prefixes(n, &crate::hcs::network::all_networks()?)?;
     if n.internet {
         if n.hns_nat {
             check_hns_nat(n)?;
@@ -185,14 +241,15 @@ pub fn network_host(n: &Network, guid: &str) -> Result<()> {
     valid_network(n)?;
     admin()?;
     let adapter = ip::adapter(guid)?;
-    ip::assert_routes(Some(&adapter))?;
+    ip::assert_routes(n, Some(&adapter))?;
+    super::assert_network_prefixes(n, &crate::hcs::network::all_networks()?)?;
     if n.hns_nat {
         check_hns_nat(n)?;
     }
     if n.internet && !n.hns_nat {
         check_winnat(n, false)?;
     }
-    ip::ensure_gateway(&adapter, n.hns_nat)?;
+    ip::ensure_gateway(&adapter, n)?;
     if n.internet && !n.hns_nat {
         check_winnat(n, true)?;
     }
@@ -208,7 +265,7 @@ pub fn network_cleanup(n: &Network) -> Result<()> {
     let wmi = nat_session()?;
     let nats = read_nats(&wmi)?;
     let owned: Vec<_> = nats.iter().filter(|v| v.name == n.name).collect();
-    if owned.len() > 1 || owned.first().is_some_and(|v| v.prefix != SUBNET) {
+    if owned.len() > 1 || owned.first().is_some_and(|v| v.prefix != n.subnet) {
         bail!("Managed NAT prefix or identity mismatch; refusing deletion");
     }
     if let Some(nat) = owned.first() {
@@ -236,7 +293,7 @@ fn rule_exists(rules: &INetFwRules, name: &str) -> Result<bool> {
         Err(e) => Err(e).context("Check existing firewall rule"),
     }
 }
-fn add_rule(rules: &INetFwRules, name: &str, alias: &str) -> Result<()> {
+fn add_rule(rules: &INetFwRules, name: &str, alias: &str, n: &Network) -> Result<()> {
     if rule_exists(rules, name)? {
         bail!("Firewall rule already exists; refusing overwrite");
     }
@@ -247,8 +304,8 @@ fn add_rule(rules: &INetFwRules, name: &str, alias: &str) -> Result<()> {
         rule.SetDescription(&BSTR::from("Open VM Lite managed SMB session"))?;
         rule.SetProtocol(6)?;
         rule.SetLocalPorts(&BSTR::from("445"))?;
-        rule.SetLocalAddresses(&BSTR::from(HOST))?;
-        rule.SetRemoteAddresses(&BSTR::from(GUEST))?;
+        rule.SetLocalAddresses(&BSTR::from(n.host_ip().to_string().as_str()))?;
+        rule.SetRemoteAddresses(&BSTR::from(n.guest_ip().to_string().as_str()))?;
         rule.SetInterfaces(&interfaces.0)?;
         rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
         rule.SetDirection(NET_FW_RULE_DIR_IN)?;
@@ -330,7 +387,7 @@ pub fn share(
         {
             bail!("SMB encryption/caching verification failed");
         }
-        add_rule(&rules, name, &adapter.alias)
+        add_rule(&rules, name, &adapter.alias, n)
     })();
     if let Err(e) = setup {
         if let Err(cleanup) = remove_share(&wmi, name) {

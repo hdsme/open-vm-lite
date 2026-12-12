@@ -56,7 +56,7 @@ pub fn start(
                 p["State"]
             );
         }
-        crate::host::preflight(s.memory)?;
+        crate::host::preflight_deferred(s.memory)?;
         if s.network.hns_nat {
             eprintln!("Experimental HNS-managed NAT: if NetNat CIM is unavailable, foreign standalone NAT instances cannot be enumerated. Use only on a host without other NAT workloads.");
         }

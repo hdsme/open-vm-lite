@@ -57,11 +57,11 @@ fn ssh_path(path: &Path) -> Result<String> {
     Ok(format!("\"{p}\""))
 }
 
-fn host_entry(home: &Path, alias: &str, eol: &str) -> Result<String> {
+fn host_entry(home: &Path, alias: &str, eol: &str, guest: &str) -> Result<String> {
     validate_alias(alias)?;
     let identity = ssh_path(&home.join("id_ed25519"))?;
     let known = ssh_path(&home.join("known_hosts"))?;
-    let guest = crate::hcs::network::GUEST;
+    let guest: std::net::Ipv4Addr = guest.parse().context("Invalid guest IP")?;
     Ok([
         format!("Host {alias}"),
         format!("    HostName {guest}"),
@@ -163,13 +163,13 @@ fn exact_host_alias(config: &str, alias: &str) -> bool {
     })
 }
 
-fn managed_block(home: &Path, alias: &str, owner: &str, eol: &str) -> Result<String> {
+fn managed_block(home: &Path, alias: &str, owner: &str, eol: &str, guest: &str) -> Result<String> {
     validate_owner(owner)?;
     // Reset the host scope before the original config. Original leading
     // global options still apply to all hosts; specific settings above win.
     Ok(format!(
         "{BEGIN}{alias} {owner}{eol}{}Host *{eol}{END}{alias} {owner}{eol}",
-        host_entry(home, alias, eol)?
+        host_entry(home, alias, eol, guest)?
     ))
 }
 
@@ -179,6 +179,7 @@ fn edit_config(
     alias: &str,
     owner: &str,
     remove: bool,
+    guest: &str,
 ) -> Result<String> {
     validate_alias(alias)?;
     validate_owner(owner)?;
@@ -219,7 +220,7 @@ fn edit_config(
         },
         |b| b.start,
     );
-    remaining.insert_str(insert_at, &managed_block(home, alias, owner, eol)?);
+    remaining.insert_str(insert_at, &managed_block(home, alias, owner, eol, guest)?);
     Ok(remaining)
 }
 
@@ -329,7 +330,14 @@ fn write_config(path: &Path, original: Option<&str>, updated: &str) -> Result<()
     Ok(())
 }
 
-pub fn update(path: &Path, home: &Path, alias: &str, owner: &str, remove: bool) -> Result<bool> {
+pub fn update(
+    path: &Path,
+    home: &Path,
+    alias: &str,
+    owner: &str,
+    remove: bool,
+    guest: &str,
+) -> Result<bool> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -353,6 +361,7 @@ pub fn update(path: &Path, home: &Path, alias: &str, owner: &str, remove: bool) 
         alias,
         owner,
         remove,
+        guest,
     )?;
     if updated == original.as_deref().unwrap_or("") {
         return Ok(false);
@@ -370,7 +379,7 @@ fn contains_include(config: &str) -> bool {
     })
 }
 
-pub fn status(path: &Path, home: &Path, alias: &str, owner: &str) -> Result<Value> {
+pub fn status(path: &Path, home: &Path, alias: &str, owner: &str, guest: &str) -> Result<Value> {
     validate_alias(alias)?;
     validate_owner(owner)?;
     let config = read_config(path)?.unwrap_or_default();
@@ -380,7 +389,7 @@ pub fn status(path: &Path, home: &Path, alias: &str, owner: &str) -> Result<Valu
         .find(|b| b.alias.eq_ignore_ascii_case(alias));
     let owned = block.is_some_and(|b| b.owner == owner);
     let matches = if owned {
-        edit_config(&config, home, alias, owner, false).is_ok_and(|new| new == config)
+        edit_config(&config, home, alias, owner, false, guest).is_ok_and(|new| new == config)
     } else {
         false
     };
@@ -433,6 +442,15 @@ mod tests {
         }
     }
     #[test]
+    fn dynamic_host_and_key_alias() {
+        let config =
+            edit_config("", &home(), "open-vm-lite", OWNER, false, "172.29.100.2").unwrap();
+        assert!(config.contains("HostName 172.29.100.2"));
+        assert!(config.contains("HostKeyAlias 172.29.100.2"));
+        assert!(!config.contains("192.168.230.2"));
+    }
+
+    #[test]
     fn roundtrip_and_idempotency() {
         for original in [
             "",
@@ -440,16 +458,40 @@ mod tests {
             "\u{feff}# user\r\nHost *\r\n    ServerAliveInterval 20\r\n",
             "User someone\nInclude extra.conf\n",
         ] {
-            let updated = edit_config(original, &home(), "open-vm-lite", OWNER, false).unwrap();
+            let updated = edit_config(
+                original,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                false,
+                "192.168.230.2",
+            )
+            .unwrap();
             assert!(updated.contains("Host open-vm-lite"));
             assert!(updated.contains("StrictHostKeyChecking yes"));
             assert_eq!(
                 updated,
-                edit_config(&updated, &home(), "open-vm-lite", OWNER, false).unwrap()
+                edit_config(
+                    &updated,
+                    &home(),
+                    "open-vm-lite",
+                    OWNER,
+                    false,
+                    "192.168.230.2"
+                )
+                .unwrap()
             );
             assert_eq!(
                 original,
-                edit_config(&updated, &home(), "open-vm-lite", OWNER, true).unwrap()
+                edit_config(
+                    &updated,
+                    &home(),
+                    "open-vm-lite",
+                    OWNER,
+                    true,
+                    "192.168.230.2"
+                )
+                .unwrap()
             );
         }
     }
@@ -460,18 +502,37 @@ mod tests {
             &home(),
             "open-vm-lite",
             OWNER,
-            false
+            false,
+            "192.168.230.2"
         )
         .is_err());
-        let managed = edit_config("", &home(), "open-vm-lite", OWNER, false).unwrap();
-        assert!(edit_config(&managed, &home(), "open-vm-lite", OTHER, false).is_err());
-        assert!(edit_config(&managed, &home(), "open-vm-lite", OTHER, true).is_err());
+        let managed =
+            edit_config("", &home(), "open-vm-lite", OWNER, false, "192.168.230.2").unwrap();
+        assert!(edit_config(
+            &managed,
+            &home(),
+            "open-vm-lite",
+            OTHER,
+            false,
+            "192.168.230.2"
+        )
+        .is_err());
+        assert!(edit_config(
+            &managed,
+            &home(),
+            "open-vm-lite",
+            OTHER,
+            true,
+            "192.168.230.2"
+        )
+        .is_err());
         assert!(edit_config(
             &managed.replace(END, "# removed "),
             &home(),
             "open-vm-lite",
             OWNER,
-            false
+            false,
+            "192.168.230.2"
         )
         .is_err());
         assert!(validate_alias("evil\nHost *").is_err());
@@ -479,19 +540,27 @@ mod tests {
     }
     #[test]
     fn multiple_aliases_preserve_each_other() {
-        let first = edit_config("Host old\n User old\n", &home(), "one", OWNER, false).unwrap();
-        let both = edit_config(&first, &home(), "two", OTHER, false).unwrap();
+        let first = edit_config(
+            "Host old\n User old\n",
+            &home(),
+            "one",
+            OWNER,
+            false,
+            "192.168.230.2",
+        )
+        .unwrap();
+        let both = edit_config(&first, &home(), "two", OTHER, false, "192.168.230.2").unwrap();
         assert_eq!(
             first,
-            edit_config(&both, &home(), "two", OTHER, true).unwrap()
+            edit_config(&both, &home(), "two", OTHER, true, "192.168.230.2").unwrap()
         );
         assert_eq!(
             both,
-            edit_config(&both, &home(), "one", OWNER, false).unwrap()
+            edit_config(&both, &home(), "one", OWNER, false, "192.168.230.2").unwrap()
         );
         assert_eq!(
             both,
-            edit_config(&both, &home(), "two", OTHER, false).unwrap()
+            edit_config(&both, &home(), "two", OTHER, false, "192.168.230.2").unwrap()
         );
     }
     #[test]
@@ -532,7 +601,14 @@ mod tests {
                 }
                 Err(e) => return Err(e),
             };
-            update(&config, &home(), "open-vm-lite", OWNER, false)?;
+            update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                false,
+                "192.168.230.2",
+            )?;
             let managed = evaluate("open-vm-lite")?;
             for expected in [
                 "hostname 192.168.230.2",
@@ -560,7 +636,14 @@ mod tests {
                 evaluate("github.com")?,
                 "unrelated host effective config changed"
             );
-            update(&config, &home(), "open-vm-lite", OWNER, true)?;
+            update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                true,
+                "192.168.230.2",
+            )?;
             assert_eq!(fs::read_to_string(&config)?, original);
             Ok(())
         })();
@@ -580,18 +663,61 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let config = path.join("config");
         let result = (|| -> Result<()> {
-            assert!(!update(&config, &home(), "open-vm-lite", OWNER, true)?);
-            assert!(update(&config, &home(), "open-vm-lite", OWNER, false)?);
-            assert!(!update(&config, &home(), "open-vm-lite", OWNER, false)?);
+            assert!(!update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                true,
+                "192.168.230.2"
+            )?);
+            assert!(update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                false,
+                "192.168.230.2"
+            )?);
+            assert!(!update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                false,
+                "192.168.230.2"
+            )?);
             assert_eq!(
-                status(&config, &home(), "open-vm-lite", OWNER)?["matches_expected"],
+                status(&config, &home(), "open-vm-lite", OWNER, "192.168.230.2")?
+                    ["matches_expected"],
                 true
             );
-            assert!(update(&config, &home(), "open-vm-lite", OWNER, true)?);
+            assert!(update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                true,
+                "192.168.230.2"
+            )?);
             assert_eq!(fs::read_to_string(&config)?, "");
             fs::write(&config, "Host other\n User git\n")?;
-            assert!(update(&config, &home(), "open-vm-lite", OWNER, false)?);
-            assert!(update(&config, &home(), "open-vm-lite", OWNER, true)?);
+            assert!(update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                false,
+                "192.168.230.2"
+            )?);
+            assert!(update(
+                &config,
+                &home(),
+                "open-vm-lite",
+                OWNER,
+                true,
+                "192.168.230.2"
+            )?);
             assert_eq!(fs::read_to_string(&config)?, "Host other\n User git\n");
             Ok(())
         })();

@@ -3,7 +3,9 @@ use crate::hcs::network::Network;
 use anyhow::{bail, Result};
 
 mod system;
+#[cfg(windows)]
 pub use system::preflight;
+pub use system::preflight_deferred;
 
 #[cfg(windows)]
 mod ip;
@@ -17,12 +19,16 @@ mod wmi;
 pub(crate) use legacy::owned_network as legacy_network;
 #[cfg(windows)]
 pub use windows_host::{
-    doctor, network_cleanup, network_host, network_preflight, share, ssh_preflight, unshare,
+    allocate_network, doctor, network_cleanup, network_host, network_preflight, share,
+    ssh_preflight, unshare,
 };
 
 #[cfg(not(windows))]
 mod unsupported {
     use super::*;
+    pub fn allocate_network(_: &mut Network, _: bool) -> Result<()> {
+        bail!("Host networking requires Windows")
+    }
     pub fn doctor() -> Result<String> {
         bail!("Host diagnostics require Windows")
     }
@@ -49,7 +55,11 @@ mod unsupported {
 pub use unsupported::*;
 
 #[cfg(any(windows, test))]
-fn prefix_overlap(address: std::net::Ipv4Addr, length: u8) -> Result<bool> {
+fn prefix_overlap(
+    base: std::net::Ipv4Addr,
+    address: std::net::Ipv4Addr,
+    length: u8,
+) -> Result<bool> {
     if length > 32 {
         bail!("Invalid IPv4 route prefix length");
     }
@@ -57,17 +67,113 @@ fn prefix_overlap(address: std::net::Ipv4Addr, length: u8) -> Result<bool> {
         return Ok(false);
     }
     let mask = u32::MAX << (32 - length.min(24));
-    Ok(u32::from(address) & mask == u32::from(std::net::Ipv4Addr::new(192, 168, 230, 0)) & mask)
+    Ok(u32::from(address) & mask == u32::from(base) & mask)
 }
 
 #[cfg(any(windows, test))]
 fn route_conflicts(
+    base: std::net::Ipv4Addr,
     address: std::net::Ipv4Addr,
     length: u8,
     index: u32,
     owned: Option<u32>,
 ) -> Result<bool> {
-    Ok(Some(index) != owned && prefix_overlap(address, length)?)
+    Ok(Some(index) != owned && prefix_overlap(base, address, length)?)
+}
+
+#[cfg(any(windows, test))]
+fn parse_prefix(text: &str) -> Result<Option<(std::net::Ipv4Addr, u8)>> {
+    use anyhow::Context;
+    let (address, length) = text.split_once('/').context("Malformed network CIDR")?;
+    let ip: std::net::IpAddr = address.parse()?;
+    let length: u8 = length.parse()?;
+    match ip {
+        std::net::IpAddr::V4(ip) if (1..=32).contains(&length) => Ok(Some((ip, length))),
+        std::net::IpAddr::V6(_) if length <= 128 => Ok(None),
+        _ => bail!("Invalid network prefix: {text}"),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn network_prefixes(rows: &[serde_json::Value]) -> Result<Vec<(std::net::Ipv4Addr, u8)>> {
+    use anyhow::Context;
+    let mut result = Vec::new();
+    for row in rows {
+        for subnets in row["Ipams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|ipam| &ipam["Subnets"])
+            .chain(std::iter::once(&row["Subnets"]))
+        {
+            if subnets.is_null() {
+                continue;
+            }
+            for subnet in subnets.as_array().context("Invalid HCN subnet array")? {
+                let prefix = subnet["IpAddressPrefix"]
+                    .as_str()
+                    .or_else(|| subnet["AddressPrefix"].as_str())
+                    .context("Missing HCN subnet prefix")?;
+                if let Some(prefix) = parse_prefix(prefix)? {
+                    result.push(prefix);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(any(windows, test))]
+fn assert_network_prefixes(n: &Network, rows: &[serde_json::Value]) -> Result<()> {
+    for row in rows {
+        let id = row["ID"].as_str().unwrap_or("").trim_matches(['{', '}']);
+        if !crate::hcs::network::valid_guid(id) {
+            bail!("Invalid HCN network ID during prefix check");
+        }
+        if id.eq_ignore_ascii_case(&n.network_id) {
+            if row["Name"] != n.name || row["Owner"] != n.name {
+                bail!("HCN network ownership mismatch");
+            }
+            continue;
+        }
+        for (ip, bits) in network_prefixes(std::slice::from_ref(row))? {
+            if prefix_overlap(n.base(), ip, bits)? {
+                bail!(
+                    "Sandbox subnet {} overlaps HCN network {} ({ip}/{bits})",
+                    n.subnet,
+                    row["Name"]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn choose_subnet(occupied: &[(std::net::Ipv4Addr, u8)], seed: u32) -> Result<String> {
+    use std::net::Ipv4Addr;
+    // Keep the old default when free. Rotate private /24 candidates using the
+    // randomly generated network ID, then check every candidate for overlap.
+    let legacy = Ipv4Addr::new(192, 168, 230, 0);
+    let candidates = std::iter::once(legacy)
+        .chain((0..4096u32).map(|i| Ipv4Addr::from(0xac100000 + (((seed % 4096 + i) % 4096) << 8))))
+        .chain((0..256u32).map(|i| Ipv4Addr::from(0xc0a80000 + (((seed % 256 + i) % 256) << 8))))
+        .chain(
+            (0..65536u32).map(|i| Ipv4Addr::from(0x0a000000 + (((seed % 65536 + i) % 65536) << 8))),
+        );
+    for base in candidates {
+        let mut conflict = false;
+        for &(addr, len) in occupied {
+            if prefix_overlap(base, addr, len)? {
+                conflict = true;
+                break;
+            }
+        }
+        if !conflict {
+            return Ok(format!("{base}/24"));
+        }
+    }
+    bail!("No conflict-free RFC1918 /24 found; inspect host LAN, VPN, HCN and NAT prefixes")
 }
 
 #[cfg(any(windows, test))]
@@ -163,7 +269,7 @@ fn validate_nats<'a>(
 ) -> Result<Option<&'a Nat>> {
     let mut owned = None;
     for nat in nats {
-        if nat.prefix != crate::hcs::network::SUBNET
+        if nat.prefix != n.subnet
             || nat.name.is_empty()
             || !(nat.name == n.name || legacy_nat_name == Some(nat.name.as_str()))
             || owned.is_some()
@@ -185,6 +291,7 @@ mod tests {
             name: "OpenVMLite-87442d4d".into(),
             internet: true,
             hns_nat: false,
+            subnet: crate::hcs::network::legacy_subnet(),
         }
     }
     #[test]
@@ -198,18 +305,65 @@ mod tests {
             ("10.0.0.0", 8, false),
         ] {
             assert_eq!(
-                prefix_overlap(addr.parse().unwrap(), len).unwrap(),
+                prefix_overlap("192.168.230.0".parse().unwrap(), addr.parse().unwrap(), len)
+                    .unwrap(),
                 expected
             );
         }
-        assert!(prefix_overlap("0.0.0.0".parse().unwrap(), 33).is_err());
+        assert!(prefix_overlap(
+            "192.168.230.0".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            33
+        )
+        .is_err());
+    }
+    #[test]
+    fn allocator_avoids_host_vpn_and_hcn_subnets() {
+        let occupied = vec![
+            ("192.168.230.0".parse().unwrap(), 24),
+            ("172.16.0.0".parse().unwrap(), 12),
+        ];
+        let selected = choose_subnet(&occupied, 7).unwrap();
+        assert_ne!(selected, crate::hcs::network::SUBNET);
+        let base = crate::hcs::network::subnet_base(&selected).unwrap();
+        for (ip, bits) in occupied {
+            assert!(!prefix_overlap(base, ip, bits).unwrap());
+        }
+        let rows = [
+            serde_json::json!({"Ipams":[{"Subnets":[{"IpAddressPrefix":"192.168.7.0/24"},{"IpAddressPrefix":"fd00::/64"}]}]}),
+        ];
+        assert_eq!(
+            network_prefixes(&rows).unwrap(),
+            vec![("192.168.7.0".parse().unwrap(), 24)]
+        );
+        assert!(choose_subnet(
+            &[
+                ("192.168.0.0".parse().unwrap(), 16),
+                ("172.16.0.0".parse().unwrap(), 12),
+                ("10.0.0.0".parse().unwrap(), 8)
+            ],
+            0
+        )
+        .is_err());
+    }
+    #[test]
+    fn dormant_hcn_network_conflict_is_rejected() {
+        let n = network();
+        let owned = serde_json::json!({"ID":n.network_id,"Name":n.name,"Owner":n.name,"Ipams":[{"Subnets":[{"IpAddressPrefix":n.subnet}]}]});
+        assert!(assert_network_prefixes(&n, std::slice::from_ref(&owned)).is_ok());
+        let mut foreign = owned.clone();
+        foreign["ID"] = "11111111-1111-4111-8111-111111111111".into();
+        assert!(assert_network_prefixes(&n, &[foreign]).is_err());
+        let mut forged = owned.clone();
+        forged["Owner"] = "other".into();
+        assert!(assert_network_prefixes(&n, &[forged]).is_err());
     }
     #[test]
     fn only_owned_interface_routes_are_exempt() {
         let ip = "192.168.230.0".parse().unwrap();
-        assert!(!route_conflicts(ip, 24, 42, Some(42)).unwrap());
-        assert!(route_conflicts(ip, 24, 99, Some(42)).unwrap());
-        assert!(route_conflicts(ip, 24, 42, None).unwrap());
+        assert!(!route_conflicts(ip, ip, 24, 42, Some(42)).unwrap());
+        assert!(route_conflicts(ip, ip, 24, 99, Some(42)).unwrap());
+        assert!(route_conflicts(ip, ip, 24, 42, None).unwrap());
     }
     #[test]
     fn legacy_hns_response_and_ownership_guards() {

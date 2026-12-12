@@ -12,11 +12,22 @@ fn memory_preflight(guest_mb: u32, available_mb: u64) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub use native::preflight;
+pub use native::{preflight, preflight_deferred};
 
 #[cfg(not(windows))]
-pub fn preflight(_memory: u32) -> Result<()> {
+pub fn preflight_deferred(_memory: u32) -> Result<()> {
     bail!("HCS preflight requires Windows")
+}
+
+#[cfg(any(windows, test))]
+fn deferred_preflight(guest: u32, available: u64, commit: u64) -> Result<()> {
+    // Budget boot working set, not the full maximum, while still checking
+    // that Windows can commit the configured cap. Never disable host reserve.
+    memory_preflight(guest.min(512), available)?;
+    if commit < u64::from(guest) + 1152 {
+        bail!("Insufficient available Windows commit capacity for {guest} MiB maximum plus 1152 MiB host reserve; enable a system-managed pagefile or close applications.");
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -132,7 +143,7 @@ mod native {
 
     // __cpuid required unsafe on the minimum supported Rust toolchain.
     #[allow(unused_unsafe)]
-    pub fn preflight(memory: u32) -> Result<()> {
+    fn preflight_system() -> Result<()> {
         if !is_admin()? {
             bail!("Run as Administrator for HCS VM creation.");
         }
@@ -146,7 +157,26 @@ mod native {
         if service_status("vmcompute")? != Some(SERVICE_RUNNING) {
             bail!("Host Compute Service (vmcompute) is not running.");
         }
+        Ok(())
+    }
+    pub fn preflight(memory: u32) -> Result<()> {
+        preflight_system()?;
         memory_preflight(memory, available_mb()?)
+    }
+    pub fn preflight_deferred(memory: u32) -> Result<()> {
+        preflight_system()?;
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return Err(std::io::Error::last_os_error()).context("GlobalMemoryStatusEx");
+        }
+        deferred_preflight(
+            memory,
+            status.ullAvailPhys / 1048576,
+            status.ullAvailPageFile / 1048576,
+        )
     }
 
     #[cfg(test)]
@@ -171,4 +201,7 @@ fn memory_reserve_unchanged() {
     assert!(memory_preflight(512, 1664).is_ok());
     assert!(memory_preflight(1024, 2175).is_err());
     assert!(memory_preflight(1024, 2176).is_ok());
+    assert!(deferred_preflight(1024, 1664, 2176).is_ok());
+    assert!(deferred_preflight(1024, 1663, 2176).is_err());
+    assert!(deferred_preflight(1024, 1664, 2175).is_err());
 }
