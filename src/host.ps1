@@ -12,11 +12,6 @@ function IsAdministrator {
 function AvailableMB {
     [math]::Floor((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
 }
-function AssertMemory([int]$mb) {
-    if ((AvailableMB) -lt ($mb + 1024 + 128)) {
-        throw "Insufficient available host RAM: require guest RAM + 1152 MiB. Close applications first."
-    }
-}
 if ($action -eq 'doctor') {
     $os = Get-CimInstance Win32_OperatingSystem
     $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -41,20 +36,6 @@ if ($action -eq 'doctor') {
         ssh_keygen = [bool](Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue)
     } | ConvertTo-Json -Compress
     exit
-}
-if ($action -eq 'hcs_preflight') {
-    try {
-        if (-not (IsAdministrator)) { throw 'Run as Administrator for HCS VM creation.' }
-        $os = Get-CimInstance Win32_OperatingSystem
-        if ([int]$os.BuildNumber -lt 17763 -or $os.OSArchitecture -notmatch '64') { throw 'Requires Windows x64 build 17763 or later.' }
-        if (-not (Get-CimInstance Win32_ComputerSystem).HypervisorPresent) { throw 'Windows hypervisor is not active.' }
-        if ((Get-Service vmcompute -ErrorAction Stop).Status -ne 'Running') { throw 'Host Compute Service (vmcompute) is not running.' }
-        AssertMemory ([int]$env:CS_MEMORY)
-    } catch {
-        [Console]::Error.WriteLine($_.Exception.Message)
-        exit 1
-    }
-    exit 0
 }
 # Native HCS owns VM lifetime. PowerShell is only a host networking/SMB helper.
 function AssertAdmin {

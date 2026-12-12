@@ -1,9 +1,9 @@
 mod hcs;
+mod host_bridge;
 mod runtime;
 mod seed;
 mod vscode;
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -177,34 +177,7 @@ struct Mount {
     share: String,
 }
 use hcs::network::{GUEST, HOST};
-fn host(action: &str, vars: &[(&str, &str)]) -> Result<String> {
-    if !cfg!(windows) {
-        bail!("HCS operations require Windows; this build is for CLI/unit testing only");
-    }
-    let encoded = STANDARD.encode(
-        include_str!("host.ps1")
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
-        .env("CS_ACTION", action)
-        .envs(vars.iter().copied())
-        .output()
-        .context("launch Windows PowerShell")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        bail!(
-            "Host action {action} failed ({}): {} {}",
-            out.status,
-            stderr.trim(),
-            stdout.trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
+use host_bridge::run as host;
 fn normal_path(path: &Path) -> Result<PathBuf> {
     let full = fs::canonicalize(path)?;
     let text = full.to_str().context("path is not Unicode")?;
@@ -412,7 +385,7 @@ fn init(
         bail!("Debian VHDX not found: {}", image.display());
     }
     // Fail before generating keys, touching state or copying the guest disk.
-    host("hcs_preflight", &[("CS_MEMORY", &memory.to_string())])?;
+    host_bridge::preflight(memory)?;
     hcs::check()?;
     let (name, mut network) = runtime::identity(internet)?;
     network.hns_nat = hns_nat;

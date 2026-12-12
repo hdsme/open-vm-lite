@@ -56,13 +56,15 @@ These are project runtime observations and implementation status, not independen
 flowchart TB
     subgraph Windows["Windows host"]
         CLI["Open VM Lite (Rust CLI)"]
-        PS["PowerShell helpers: diagnostics, IP, NAT, SMB"]
+        Native["Native Windows preflight: token, RAM, OS, SCM, CPUID"]
+        PS["PowerShell bridge: diagnostics, IP, NAT, SMB"]
         HCS["HCS / ComputeCore.dll / vmcompute"]
         HCN["HCN / ComputeNetwork.dll / hns"]
         NAT["WinNAT + host network"]
         SSH["Windows OpenSSH / VS Code Remote - SSH"]
         CLI --> HCS
         CLI --> HCN
+        CLI --> Native
         CLI --> PS
         PS --> NAT
         HCN --> NAT
@@ -105,7 +107,7 @@ flowchart TB
 
 HCS handles are managed with Rust RAII. The default persistent VM does not terminate when the CLI closes its handle. HCN resources are verified against recorded IDs, names, owners and network membership. Before restarting a stopped VM, only the recorded endpoint is recreated to avoid stale switch attachments.
 
-The host script configures only the sandbox's verified management interface and named NAT. It refuses conflicting routes and foreign WinNAT instances rather than resetting the host network. PowerShell does not manage VM creation.
+The host script configures only the sandbox's verified management interface and named NAT. It refuses conflicting routes and foreign WinNAT instances rather than resetting the host network. PowerShell does not manage VM creation. HCS preflight uses native Windows APIs for elevation, OS build, available physical RAM and vmcompute status, plus CPUID hypervisor detection. The remaining embedded PowerShell helper is sent through a redirected stdin pipe using a small fixed command-line bootstrap, not as a full -EncodedCommand argument. No temporary script file is required. The helper uses the system PowerShell executable rather than searching PATH.
 
 ### Relationship to other approaches
 
@@ -497,6 +499,11 @@ Do not use this procedure to delete the original VHDX or unrelated Windows netwo
 
 ## Troubleshooting
 
+### Windows error 206: launch Windows PowerShell
+
+The older host helper was passed entirely through -EncodedCommand. A script of 13,846 characters became 36,924 Base64 characters (UTF-16LE), exceeding the 32,767 UTF-16 code-unit CreateProcessW command-line limit even before other arguments. Updated releases stream the script over stdin and use native Rust HCS preflight. Replace the EXE with the matching updated build; enabling long paths, renaming the VHDX or rebuilding the image is not required for this fix. Other preflight failures, including insufficient RAM and HCN/WinNAT provider errors, are separate issues.
+
+
 ### HCS access denied: 0x8037011B
 
 Run doctor, verify administrator=true and retry lifecycle commands in elevated PowerShell. This HRESULT indicates insufficient HCS privileges [14], not a DNS or Linux error. If the VM is running, direct SSH and VS Code can be used from a normal terminal.
@@ -610,7 +617,8 @@ The executable is at `target/x86_64-pc-windows-msvc/release/open-vm-lite.exe` wi
 src/
   main.rs           # CLI, state, initialization, SSH and mount orchestration
   runtime.rs        # VM lifecycle, networking, diagnostics
-  host.ps1          # host preflight, IP/NAT/SMB helpers
+  host_bridge.rs    # native HCS preflight and bounded PowerShell stdin transport
+  host.ps1          # remaining doctor, IP/NAT/SMB and HNS helpers
   seed.rs           # NoCloud ISO9660/Joliet generation
   vscode.rs         # managed SSH config and editor launch
   hcs/              # native HCS, HCN, serial console and VM disk ACL
@@ -642,7 +650,7 @@ The existing release image is not rebuilt by Windows CI. Rebuilding from current
 
 ### Automated checks
 
-The Windows CI builds the MSVC target, runs formatting, Clippy, Rust tests, HCS/HCN schema checks, PowerShell parsing, mocked route/NAT regressions and CLI help checks. Linux CI runs guest installer regressions. The optional HCS runtime probe requires a suitable hypervisor-capable Windows runner; passing static checks does not establish runtime compatibility.
+The Windows CI builds the MSVC target, runs formatting, Clippy, Rust tests, HCS/HCN schema checks, PowerShell parsing, oversized stdin payload/Unicode/exit-code regression tests, native Windows API query tests, doctor JSON smoke test, mocked route/NAT regressions and CLI help checks. Linux CI runs guest installer regressions. The optional HCS runtime probe requires a suitable hypervisor-capable Windows runner; passing static checks does not establish runtime compatibility.
 
 ### Real Windows smoke test
 

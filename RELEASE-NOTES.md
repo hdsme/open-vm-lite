@@ -84,3 +84,8 @@ Build 17763.9623 with VMP-only successfully created a native HCS VM and booted D
 Added deploy.ps1 to the portable distribution: prepares the host without forced reboot, creates or resumes a sandbox, automatically stores newly generated serial credentials inside the restricted state directory without printing the password, validates guest readiness and optionally registers Remote SSH. Explicit offline/HNS NAT modes supported.
 
 All new init modes now enable serial login and save account.txt automatically, with no required account flag and no password printed. Old --serial-login and --save-account flags are accepted silently for compatibility. Existing VM state is unchanged.
+
+
+### Host transport and native HCS preflight
+
+Fix Windows error 206 caused by passing a 36,924-character encoded PowerShell helper through CreateProcessW. The embedded helper now travels over stdin with a bounded bootstrap, explicit UTF-8 output, child exit-status propagation and a System32 PowerShell path. HCS preflight for init, start, diagnostics and probes now uses native Windows APIs (token membership, RtlGetVersion, GlobalMemoryStatusEx, service control manager and CPUID). Existing HCN, WinNAT, HNS NAT and SMB ownership checks remain intact. Added large-script, encoding, exit-status, native-query and doctor regression coverage to Windows CI. No guest VHDX or state format changes. Windows runtime validation remains required.

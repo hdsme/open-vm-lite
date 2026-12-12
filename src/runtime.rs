@@ -68,7 +68,7 @@ pub fn start(
                 p["State"]
             );
         }
-        host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
+        crate::host_bridge::preflight(s.memory)?;
         if s.network.hns_nat {
             eprintln!("Experimental HNS-managed NAT: if NetNat CIM is unavailable, foreign standalone NAT instances cannot be enumerated. Use only on a host without other NAT workloads.");
         }
@@ -215,7 +215,7 @@ pub fn diagnose(home: &Path, s: &State) -> Result<Value> {
         if status(s)?["State"] != "Stopped" {
             bail!("Stop sandbox before diagnosing HCS create")
         }
-        host("hcs_preflight", &[("CS_MEMORY", &s.memory.to_string())])?;
+        crate::host_bridge::preflight(s.memory)?;
         let network = if s.console_only {
             None
         } else {
