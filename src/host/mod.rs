@@ -16,12 +16,17 @@ mod windows_host;
 #[cfg(windows)]
 mod wmi;
 #[cfg(windows)]
+pub(crate) mod worker;
+#[cfg(windows)]
 pub(crate) use legacy::{owned_network as legacy_network, worker as legacy_worker};
 #[cfg(windows)]
 pub use windows_host::{
     allocate_network, doctor, network_cleanup, network_diagnostics, network_host,
     network_preflight, share, ssh_preflight, unshare,
 };
+
+#[cfg(windows)]
+pub(crate) use windows_host::nat_worker;
 
 #[cfg(not(windows))]
 mod unsupported {
@@ -297,7 +302,7 @@ fn validate_share(n: &Network, name: &str) -> Result<()> {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Nat {
     name: String,
     prefix: String,

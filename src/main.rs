@@ -32,6 +32,12 @@ enum Action {
     #[cfg(windows)]
     #[command(hide = true)]
     InternalHnsQuery,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    InternalHcnQuery,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    InternalNatQuery,
     /// Check native ComputeCore.dll exports without creating a VM.
     HcsCheck,
     /// Create-only compatibility tests using a disposable disk copy and a dummy seed.
@@ -476,7 +482,10 @@ fn init(
         format!("{} {server}\n", s.network.guest_ip()),
     )?;
     let private = fs::read_to_string(home.join("host_ed25519"))?;
-    let user_data = guest_user_data(&client, &server, &private, Some(&password))?;
+    let mut user_data = guest_user_data(&client, &server, &private, Some(&password))?;
+    if console_only {
+        user_data = console_seed(user_data);
+    }
     let net = guest_network_config(&s.network, console_only);
     let disk = home.join("linux.vhdx");
     let seedfile = home.join("seed.iso");
@@ -611,6 +620,13 @@ fn guest_user_data(
         user_data.push_str(&format!("chpasswd:\n  expire: false\n  users:\n    - name: developer\n      password: '{password}'\n      type: text\n"));
     }
     Ok(user_data)
+}
+fn console_seed(config: String) -> String {
+    config.replacen(
+        "\nruncmd:\n",
+        "\nruncmd:\n  - [systemctl, mask, systemd-networkd-wait-online.service]\n",
+        1,
+    )
 }
 fn with_guest_installer(config: &str, installer: &str) -> Result<String> {
     let (before, after) = config
@@ -950,6 +966,13 @@ fn run_vm(
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    match cli.command {
+        Action::InternalHnsQuery => return host::legacy_worker(),
+        Action::InternalHcnQuery => return hcs::network::inventory_worker(),
+        Action::InternalNatQuery => return host::nat_worker(),
+        _ => {}
+    }
     let local = std::env::var_os("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("OpenVMLite-HCS"))
         .unwrap_or_else(|| PathBuf::from(".open-vm-lite-hcs"));
@@ -967,10 +990,6 @@ fn main() -> Result<()> {
             local
         }
         None => {
-            #[cfg(windows)]
-            if matches!(cli.command, Action::InternalHnsQuery) {
-                return host::legacy_worker();
-            }
             let portable = std::env::current_exe()?
                 .parent()
                 .context("Missing executable directory")?
@@ -980,7 +999,9 @@ fn main() -> Result<()> {
     };
     match cli.command {
         #[cfg(windows)]
-        Action::InternalHnsQuery => host::legacy_worker()?,
+        Action::InternalHnsQuery | Action::InternalHcnQuery | Action::InternalNatQuery => {
+            unreachable!()
+        }
         Action::Doctor => println!("{}", host::doctor()?),
         Action::NetworkDoctor => println!(
             "{}",
@@ -1177,6 +1198,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn console_seed_masks_wait_online_only_for_console_mode() {
+        let config = "#cloud-config\nruncmd:\n  - [true]\n".to_owned();
+        let masked = console_seed(config.clone());
+        assert!(masked.contains("systemctl, mask, systemd-networkd-wait-online.service"));
+        assert!(!config.contains("wait-online"));
+        assert!(masked.contains("  - [true]"));
+    }
     #[test]
     fn default_home_reuses_portable_vm_and_refuses_ambiguity() {
         let dir = std::env::temp_dir().join(format!(

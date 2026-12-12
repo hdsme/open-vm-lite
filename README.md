@@ -250,6 +250,12 @@ Use `exit` to leave the SSH shell without stopping the VM.
 
 Both retain the disk and keys. Stop gracefully shuts down the guest and removes session-only SMB shares. Down additionally removes the owned NAT and HCN network/endpoint. Force is an explicit emergency option that may lose unsaved data.
 
+### LTSC networking diagnostics
+
+The read-only HCN, WinNAT and legacy HNS inventories run in separate native CLI workers with bounded output and timeouts (30, 45 and 20 seconds respectively). A worker crash is reported as an exit status instead of terminating the parent. The exact NetNat provider-load failure 0x80041013 is cached for the current command, so the HNS fallback does not repeatedly query a broken CIM provider. Other errors still fail closed; this does not repair the Windows provider or guarantee Internet connectivity. Network ownership and conflict checks remain mandatory.
+
+Console-only VMs have no virtual NIC. Debian may wait for systemd-networkd-wait-online during the first boot of the existing image. New console-only seeds mask the wait-online unit during cloud-init's final commands for later boots; this cannot bypass the initial wait before those commands execute. For an existing console-only VM, log in and run sudo systemctl mask systemd-networkd-wait-online.service. Do not apply that workaround to a normal networked VM. Missing regulatory.db Wi-Fi firmware is unrelated to the virtual NIC.
+
 ## Native one-command runner
 
 After VirtualMachinePlatform and OpenSSH are installed and the hypervisor is active, open an elevated terminal. The native CLI starts existing HNS/vmcompute services as needed, without enabling Windows features, modifying startup policy or rebooting:

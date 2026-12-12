@@ -459,7 +459,7 @@ mod windows {
             result("HcnDelete", hr, e)
         }
     }
-    pub fn all_networks() -> Result<Vec<Value>> {
+    fn all_networks_native() -> Result<Vec<Value>> {
         let a = Api::load()?;
         type Enumerate = unsafe extern "system" fn(*const u16, *mut Error, *mut Error) -> Hr;
         let p = unsafe { GetProcAddress(a._dll.0, c"HcnEnumerateNetworks".as_ptr()) };
@@ -492,6 +492,15 @@ mod windows {
             networks.push(a.query(&handle, false)?);
         }
         Ok(networks)
+    }
+    pub fn all_networks() -> Result<Vec<Value>> {
+        crate::host::worker::query("internal-hcn-query", "HCN inventory", 30)
+    }
+    pub fn inventory_worker() -> Result<()> {
+        crate::host::worker::disable_error_dialogs();
+        eprintln!("[HCN] Enumerating networks");
+        println!("{}", serde_json::to_string(&all_networks_native()?)?);
+        Ok(())
     }
     pub fn new_network(internet: bool) -> Result<Network> {
         let network_id = Guid::random()?.text();
@@ -651,8 +660,8 @@ mod windows {
 }
 #[cfg(windows)]
 pub use windows::{
-    all_networks, check, ensure, exists, fresh_endpoint, host_interface, inspect, new_id,
-    new_network, remove, remove_endpoint,
+    all_networks, check, ensure, exists, fresh_endpoint, host_interface, inspect, inventory_worker,
+    new_id, new_network, remove, remove_endpoint,
 };
 
 #[cfg(test)]

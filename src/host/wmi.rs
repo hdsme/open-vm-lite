@@ -11,10 +11,26 @@ use windows::{
     },
 };
 
+#[derive(Debug)]
+pub(crate) struct ComFailure(pub u32);
+impl std::fmt::Display for ComFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "COM HRESULT 0x{:08X}", self.0)
+    }
+}
+impl std::error::Error for ComFailure {}
+fn detach(e: windows::core::Error) -> ComFailure {
+    ComFailure(e.code().0 as u32)
+}
+
 pub struct Apartment;
 impl Apartment {
     pub fn new() -> Result<Self> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(detach)?
+        };
         let apartment = Self;
         let result = unsafe {
             CoInitializeSecurity(
@@ -32,7 +48,7 @@ impl Apartment {
         if let Err(e) = result {
             // Process-wide COM security may already have been initialized.
             if e.code().0 as u32 != 0x80010119 {
-                return Err(e).context("CoInitializeSecurity");
+                return Err(detach(e)).context("CoInitializeSecurity");
             }
         }
         Ok(apartment)
@@ -157,7 +173,8 @@ impl Wmi {
     pub fn connect(namespace: &str) -> Result<Self> {
         let apartment = Apartment::new()?;
         let loc: IWbemLocator =
-            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }?;
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
+                .map_err(detach)?;
         let empty = BSTR::new();
         let svc = unsafe {
             loc.ConnectServer(
@@ -170,6 +187,7 @@ impl Wmi {
                 None,
             )
         }
+        .map_err(detach)
         .with_context(|| format!("Connect WMI {namespace}"))?;
         // RPC_C_AUTHN_WINNT=10, RPC_C_AUTHZ_NONE=0.
         unsafe {
@@ -183,7 +201,8 @@ impl Wmi {
                 None,
                 EOAC_NONE,
             )
-        }?;
+        }
+        .map_err(detach)?;
         Ok(Self {
             svc,
             _apartment: apartment,
@@ -198,13 +217,14 @@ impl Wmi {
                 None,
             )
         }
+        .map_err(detach)
         .with_context(|| format!("WMI query {query}"))?;
         let mut rows = Vec::new();
         loop {
             let mut item = [None];
             let mut count = 0;
             let hr = unsafe { e.Next(30000, &mut item, &mut count) };
-            hr.ok().with_context(|| {
+            hr.ok().map_err(detach).with_context(|| {
                 format!("WMI enumeration {query} (HRESULT 0x{:08X})", hr.0 as u32)
             })?;
             if hr.0 == WBEM_S_TIMEDOUT.0 {
@@ -292,8 +312,10 @@ impl Wmi {
 
 pub fn provider_load_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|e| {
-        e.downcast_ref::<windows::core::Error>()
-            .is_some_and(|e| super::tolerated_nat_provider_error(e.code().0 as u32))
+        e.downcast_ref::<ComFailure>()
+            .is_some_and(|e| super::tolerated_nat_provider_error(e.0))
+            || e.downcast_ref::<windows::core::Error>()
+                .is_some_and(|e| super::tolerated_nat_provider_error(e.code().0 as u32))
     })
 }
 

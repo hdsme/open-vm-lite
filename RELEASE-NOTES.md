@@ -110,3 +110,8 @@ Persistent HCS VM memory now uses schema 2.1 AllowOvercommit=true and EnableDefe
 - Automatic SSH aliases preserve foreign/unmanaged entries; explicit aliases remain strict. Deployment warns rather than failing on optional VS Code registration.
 - network-doctor lists HCN and WinNAT without modification; NAT cleanup validates the persisted identity and conflicting HCN prefixes. WinNAT's one-prefix limitation remains; shared NAT is not implemented.
 - Existing demand-committed RAM configuration, disk image and credentials remain unchanged. LTSC runtime confirmation is still required.
+
+
+### LTSC inventory crash containment and console-only boot
+
+Isolated HCN and WinNAT read-only queries now use the same bounded worker design as legacy HNS. NetNat's exact provider-load failure is remembered only for the current invocation, preventing repeated failing queries; COM enumeration errors are converted to plain HRESULTs before apartment teardown. Added HCS stage diagnostics. Newly generated console-only seeds mask wait-online after initial provisioning, avoiding subsequent waits without a NIC; the first boot with the existing image can still wait for the original timeout. No image rebuild or existing guest disk modification. Actual Windows validation remains required.

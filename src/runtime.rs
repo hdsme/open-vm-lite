@@ -46,6 +46,7 @@ pub fn start(
 ) -> Result<()> {
     #[cfg(windows)]
     {
+        eprintln!("[HCS] Query VM state: {}", s.name);
         let p = hcs::status_persistent(&s.name)?;
         if p["State"] == "Running" {
             return Ok(());
@@ -56,6 +57,7 @@ pub fn start(
                 p["State"]
             );
         }
+        eprintln!("[HCS] Check memory and host readiness");
         crate::host::preflight_deferred(s.memory)?;
         if s.network.hns_nat {
             eprintln!("Experimental HNS-managed NAT: if NetNat CIM is unavailable, foreign standalone NAT instances cannot be enumerated. Use only on a host without other NAT workloads.");
