@@ -7,9 +7,9 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4)](https://github.com/hdsme/open-vm-lite)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange)](https://www.rust-lang.org/)
 
-[Download](#download) · [Quick start](#quick-start) · [Architecture](#architecture) · [VS Code](#vs-code-remote-explorer) · [CLI reference](#cli-reference) · [Troubleshooting](#troubleshooting) · [Citation](#citation)
+[Download](#download) · [Quick start](#quick-start) · [User guide](USER-GUIDE.md) · [Architecture](#architecture) · [VS Code](#vs-code-remote-explorer) · [CLI reference](#cli-reference) · [Troubleshooting](#troubleshooting) · [Citation](#citation)
 
-> **Experimental release.** Debian boot, first-boot provisioning, authenticated SSH, remote execution, Remote Explorer registration/connection and outbound HTTPS have been observed on Windows 10 Pro build 19045. Complete VS Code Server installation, restart persistence, SMB mounting and full Windows 10 LTSC 2019 networked compatibility still need end-to-end validation. On LTSC 2019 build 17763.9623, native VM creation, start, Linux kernel, root filesystem and early systemd were observed; HCN management adapter discovery and NetNat CIM failed. Intended for trusted development workloads, not adversarial code containment.
+> **Experimental release — core runtime verified on Windows 10 LTSC 2019.** On December 12, 2026, a real Windows 10 Enterprise LTSC 2019 (build 17763) host successfully initialized and booted Debian 12 with a 1024 MiB demand-commit RAM cap, automatic HNS NAT fallback, authenticated Bash, completed cloud-init, Git and outbound HTTPS (HTTP/2 200). Windows 10 Pro build 19045 also has prior successful runtime observations. Full VS Code Server installation, SMB mounting, port forwarding, stop/start and Windows reboot regression tests, and controlled RAM measurements remain outstanding. Intended for trusted development workloads, not adversarial code containment. See the [detailed user guide](USER-GUIDE.md) and [runtime evidence](#runtime-validation).
 
 ## Introduction
 
@@ -33,22 +33,24 @@ The motivation includes older Windows installations where WSL 2 may not be avail
 
 | Capability | Status |
 | --- | --- |
-| Native HCS VM creation/start with VirtualMachinePlatform | Observed on Windows 10 Pro 19045 |
+| Native HCS VM creation/start with VirtualMachinePlatform | Observed on Windows 10 Pro 19045 and LTSC 2019 build 17763 |
 | Debian 12 boot, serial login and clean cloud-init | Observed |
 | Offline installation of staged Git/CIFS packages | Observed |
 | Dedicated HCN network and authenticated SSH | Observed |
-| Default outbound WinNAT Internet; DNS and HTTPS | Observed |
+| Default outbound Internet; DNS and HTTPS | WinNAT observed on 19045; automatic HNS NAT on 17763 |
 | Interactive Linux shell and remote commands | Observed |
 | Standard Remote Explorer SSH alias and connection | Observed |
 | VS Code CLI bootstrap extraction | Observed; full server setup pending |
 | Persistent disk across stop/start, Internet after restart | Implemented; full smoke test pending |
 | Host-directory SMB/CIFS mount and SSH port forwarding | Implemented; runtime verification pending |
 | In-place Internet migration of older offline sandboxes | Implemented; runtime regression pending |
-| Windows 10 Enterprise LTSC 2019 (17763) | HCS create/start and Debian kernel/systemd observed; networked guest pending |
-| Explicit HNS-managed NAT and legacy HNS metadata lookup | Experimental; Windows runtime retest pending |
+| Windows 10 Enterprise LTSC 2019 (17763) | Core networked runtime verified: boot, SSH, cloud-init done, Git, IPv4 and HTTPS |
+| HNS-managed NAT and legacy HNS metadata lookup | Automatic fallback and legacy worker observed on LTSC 2019; broader compatibility remains experimental |
+| Native one-command run | Fresh init, start and Bash observed on LTSC 2019; command-mode exit propagation implemented |
+| Demand-committed RAM | 1024 MiB configured cap booted on LTSC 2019; per-VM working set/reclaim not benchmarked |
 | Concurrent networked sandboxes, snapshots, live resizing | Not supported |
 
-These are project runtime observations and implementation status, not independent performance benchmarks or a Microsoft compatibility certification. See [Release notes](RELEASE-NOTES.md) for development history.
+These are project runtime observations and implementation status, not independent performance benchmarks or a Microsoft compatibility certification. See [Release notes](RELEASE-NOTES.md) for development history and [User guide](USER-GUIDE.md) for everyday operation.
 
 ## Architecture
 
@@ -98,7 +100,7 @@ flowchart TB
 | Hypervisor | Windows hypervisor, activated by VirtualMachinePlatform where supported |
 | VM lifecycle | HCS 2.1 JSON configuration, native API handles and asynchronous operation completion [1–3] |
 | Virtual hardware | UEFI, SCSI boot VHDX, read-only seed ISO, one virtual CPU, capped demand-committed RAM, optional COM1 |
-| Networking | HCN 2.0 Internal network and verified endpoint, static IPv4, WinNAT [4–6] |
+| Networking | HCN 2.0 Internal + standalone WinNAT, or HNS-managed NAT network; verified endpoint and static IPv4 [4–6] |
 | Guest | Debian 12 (Bookworm), amd64 generic kernel with Hyper-V drivers [8] |
 | Provisioning | ISO9660/Joliet CIDATA volume, cloud-init NoCloud, systemd, local dpkg archives [9] |
 | Authentication | Per-sandbox Ed25519 client and host identities; pinned known_hosts [10] |
@@ -107,7 +109,7 @@ flowchart TB
 
 HCS handles are managed with Rust RAII. The default persistent VM does not terminate when the CLI closes its handle. HCN resources are verified against recorded IDs, names, owners and network membership. Before restarting a stopped VM, only the recorded endpoint is recreated to avoid stale switch attachments.
 
-The native Rust host layer configures only the verified management interface and named NAT. IP Helper APIs resolve the interface GUID, enumerate routes and configure the gateway. WMI COM accesses Windows diagnostic, WinNAT and SMB providers; firewall rules use INetFwPolicy2. NAT discovery uses public HCN v2 APIs. Optional legacy HNS metadata uses dynamically resolved HNSCall in a bounded, read-only child process; a native access violation returns a diagnostic error to the parent instead of crashing deployment. No host PowerShell process or embedded script is needed. The IP Helper-created gateway is an active configuration that is rechecked and restored at sandbox start; it is not assumed to survive a Windows reboot. HNS-managed gateways are verified, not readdressed. HCS preflight uses native token, OS, RAM, SCM and CPUID queries. The CLI still uses Windows OpenSSH and standard Windows account/ACL utilities. Optional deployment and smoke-test scripts are independent of the executable.
+The native Rust host layer configures only the verified management interface and named NAT. IP Helper APIs resolve the interface GUID, enumerate routes and configure the gateway. WMI COM accesses Windows diagnostic, WinNAT and SMB providers; firewall rules use INetFwPolicy2. HCN, WinNAT and legacy HNS read-only inventories run in bounded native child processes. Optional legacy HNS metadata uses dynamically resolved HNSCall. Worker failures are reported to the parent; the exact NetNat provider-load failure is cached for a CLI invocation. No host PowerShell process or embedded script is needed. The IP Helper-created gateway is an active configuration that is rechecked and restored at sandbox start; it is not assumed to survive a Windows reboot. HNS-managed gateways are verified, not readdressed. HCS preflight uses native token, OS, RAM, SCM and CPUID queries. The CLI still uses Windows OpenSSH and standard Windows account/ACL utilities. Optional deployment and smoke-test scripts are independent of the executable.
 
 ### Relationship to other approaches
 
@@ -125,7 +127,7 @@ No comparative RAM, startup-time or performance advantage is claimed without a c
 
 | Requirement | Details |
 | --- | --- |
-| Windows | x64; preflight requires build 17763 or newer; verified runtime on build 19045 |
+| Windows | x64; preflight requires build 17763 or newer; core runtime observed on builds 19045 and 17763 |
 | CPU | Hardware virtualization enabled in firmware, supported Windows hypervisor |
 | Host services | Host Compute Service (vmcompute); Host Network Service (hns) for networking |
 | Optional features | VirtualMachinePlatform and Windows OpenSSH Client |
@@ -146,7 +148,7 @@ Download from [GitHub Releases — v1.0.0](https://github.com/hdsme/open-vm-lite
 
 | Artifact | Description |
 | --- | --- |
-| [Portable ZIP](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/open-vm-lite-v1.0.0-windows-x64-portable.zip) | EXE, README, release notes and host helper scripts |
+| [Portable ZIP](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/open-vm-lite-v1.0.0-windows-x64-portable.zip) | EXE, README, USER-GUIDE.md, release notes and host helper scripts |
 | [open-vm-lite.exe](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/open-vm-lite.exe) | Standalone Windows x64 CLI |
 | [debian12.vhdx](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/debian12.vhdx) | Prepared Debian guest image; separate download |
 | [SHA256SUMS-windows.txt](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/SHA256SUMS-windows.txt) | Windows artifact checksums |
@@ -169,6 +171,24 @@ Compare the EXE or ZIP hash with the corresponding release checksum. The Windows
 
 ## Quick start
 
+### Start with one native command
+
+Put the current executable and the verified Debian image in the same directory, open Windows PowerShell as Administrator, and run:
+
+```powershell
+.\open-vm-lite.exe --home .\OpenVMLite run --memory 1024
+```
+
+This initializes only if state is missing, starts the VM if needed, verifies SSH and provisioning, then opens Bash in /workspace. On a prepared host, no deployment script or VS Code registration is required. Use the same home each time; omit --memory after initialization to retain the saved cap.
+
+```powershell
+.\open-vm-lite.exe --home .\OpenVMLite run
+.\open-vm-lite.exe --home .\OpenVMLite run -- git --version
+.\open-vm-lite.exe --home .\OpenVMLite stop
+```
+
+Use the [one-time host setup](USER-GUIDE.md#2-prepare-windows-once) if VirtualMachinePlatform, the hypervisor or OpenSSH is missing. For a complete command-by-command walkthrough see [USER-GUIDE.md](USER-GUIDE.md).
+
 ### One-command deployment
 
 Download [deploy.ps1](https://github.com/hdsme/open-vm-lite/releases/download/v1.0.0/deploy.ps1) or extract it from the portable ZIP. Place it with `open-vm-lite.exe` and `debian12.vhdx` in the same directory. Run Windows PowerShell as Administrator:
@@ -179,7 +199,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1
 
 The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and attempts optional Remote SSH registration; an SSH config failure is a warning, not a failed VM deployment. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. Every new `init` automatically enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. Use the matching updated executable with automatic account.txt creation. An existing VM without account.txt is reused without resetting or reissuing the old password.
 
-For LTSC 2019, first test private networking with `-Network Offline`. To opt into experimental HNS NAT use `-Network HnsNat` on a fresh sandbox, or after gracefully stopping the existing offline VM. Default Auto reuses an existing backend. For a new VM, it prefers WinNAT and tries experimental HNS NAT only for the known NetNat provider-load HRESULT 0x80041013. Explicit -Network WinNat disables fallback. Other errors fail closed; there is no silent offline fallback. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. Full LTSC network runtime remains unverified.
+On the verified LTSC 2019 host, default Auto successfully selected HNS NAT. Use Auto for a fresh sandbox on a host without competing NAT workloads. Explicit Offline, HnsNat and ConsoleOnly remain useful for diagnostics; HnsNat also supports a stopped offline migration. Default Auto reuses an existing backend. For a new VM, it prefers WinNAT and tries experimental HNS NAT only for the known NetNat provider-load HRESULT 0x80041013. Explicit -Network WinNat disables fallback. Other errors fail closed; there is no silent offline fallback. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. The core HNS NAT path is verified on the tested LTSC host; this is not a universal compatibility guarantee.
 
 ### 1. Verify the host
 
@@ -195,15 +215,17 @@ Check that the hypervisor is active, vmcompute is running, hns is running for ne
 If required, inspect the supplied helper before running it:
 
 ```powershell
-.\enable-host.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\enable-host.ps1
 ```
 
 It enables VirtualMachinePlatform and OpenSSH Client where necessary and sets hypervisorlaunchtype to auto. It does not enable Hyper-V-All, WHP, WSL or Containers. Save work and restart Windows if a reboot is required. Rerun doctor and hcs-check. If the feature is unavailable on the host build, stop and investigate rather than installing unrelated virtualization features.
 
-### 2. Initialize a sandbox
+### 2. Initialize a sandbox (manual alternative to run/deploy)
+
+For a fresh sandbox only. Reuse the same state home used by run/deploy; if state.json already exists, skip init. Start the existing HNS and vmcompute services if needed.
 
 ```powershell
-$vmHome = "$env:LOCALAPPDATA\OpenVMLite-HCS"
+$vmHome = Join-Path (Get-Location).Path "OpenVMLite"
 
 .\open-vm-lite.exe --home $vmHome init --memory 512
 ```
@@ -279,7 +301,7 @@ A previous NAT instance may still block a new sandbox: Windows WinNAT supports o
 
 `init --memory 1024` sets the maximum guest-visible RAM to 1024 MiB, not a request to pin 1 GiB of physical host RAM at startup. Persistent VM creation now uses HCS schema 2.1 with AllowOvercommit and EnableDeferredCommit. Pages are backed by Windows virtual memory and charged on access. The host preflight reserves 1152 MiB plus an estimated boot budget of min(cap, 512 MiB), and separately checks available Windows commit capacity for the full cap plus reserve. This is a conservative admission heuristic, not a guaranteed working-set size.
 
-This is demand-committed backing, not Hyper-V Dynamic Memory ballooning or WSL autoMemoryReclaim. The guest may touch all configured pages, host virtualization overhead is additional, and physical RAM can remain resident after Linux frees memory. Pagefile pressure can reduce performance. Do not disable the pagefile. Existing running VMs keep their current backing until stopped and recreated by start. The diagnostic hcs-probe retains its known physical-memory baseline; hcs-diagnose includes a separate deferred-memory profile. No unsupported-memory fallback is silent. Real Windows 1809/22H2 runtime and idle/load/release measurements remain required.
+This is demand-committed backing, not Hyper-V Dynamic Memory ballooning or WSL autoMemoryReclaim. The guest may touch all configured pages, host virtualization overhead is additional, and physical RAM can remain resident after Linux frees memory. Pagefile pressure can reduce performance. Do not disable the pagefile. Existing running VMs keep their current backing until stopped and recreated by start. The diagnostic hcs-probe retains its known physical-memory baseline; hcs-diagnose includes a separate deferred-memory profile. No unsupported-memory fallback is silent. The demand-commit configuration booted a networked 1024 MiB guest on build 17763. Controlled idle/load/release measurements, per-VM attribution and a current 22H2 regression remain required.
 
 References: [HCS memory schema](https://learn.microsoft.com/en-us/virtualization/api/hcs/schemareference) and [HCN network enumeration](https://learn.microsoft.com/en-us/virtualization/api/hcn/reference/hcnenumeratenetworks).
 
@@ -287,7 +309,7 @@ References: [HCS memory schema](https://learn.microsoft.com/en-us/virtualization
 
 | Setting | Value |
 | --- | --- |
-| HCN network type | Internal |
+| HCN network type | Internal (WinNAT/offline) or NAT (HNS-managed) |
 | Subnet | Automatically selected private /24; persisted in state.json |
 | Windows management IP / gateway | Allocated subnet + 1 |
 | Debian guest IP | Allocated subnet + 2 |
@@ -324,29 +346,26 @@ The migration creates/reuses the named NAT, records its ownership and configures
 
 ### Windows LTSC 2019 compatibility
 
-On Windows 10 Enterprise LTSC 2019 build 17763.9623 with VirtualMachinePlatform enabled and all separate Hyper-V features disabled, an HCS probe created and started a 512 MiB VM, loaded Debian 6.1, mounted ext4 and reached early systemd. The no-NIC probe waited for network-online and did not verify a complete userspace boot. Offline init succeeded; networked start failed to resolve a management adapter. NetNat CIM returned 0x80041013 even with the WinNAT driver running.
+The initial Windows 10 LTSC 2019 experiments booted a Linux kernel but could not finish network initialization: the modern management adapter metadata was missing, and NetNat CIM failed with 0x80041013. The current code queries detailed HCN metadata, uses a separate read-only legacy HNS worker for the verified management interface when required, and caches the known NetNat provider failure for the invocation. HCN and WinNAT read-only inventory calls are also isolated.
 
-The HCN query now requests schema 2.0 with Detailed (Flags=1). If the detailed HCN response lacks host-port allocation data, the CLI queries the same network by exact ID/name via a read-only legacy HNS worker in a separate process. The worker has a 20-second timeout and reports native failures such as 0xC0000005 without crashing the parent. HNS NAT preflight no longer calls legacy HNSCall: it uses HCN network enumeration and checks NAT/ICS conflicts. It checks explicit management port allocation and interface GUID, not adapter name. Errors include the last HCN/HNS properties before rollback. Actual legacy adapter creation remains to be tested. HNSCall is an undocumented legacy ABI; the CLI fails closed if it is unavailable. See [Microsoft HCN schema](https://learn.microsoft.com/en-us/virtualization/api/hcn/hns_schema) and [hcsshim HCN queries](https://github.com/microsoft/hcsshim/blob/main/hcn/hcn.go).
-
-First retry an existing offline sandbox without reinitializing:
+On December 12, 2026, baseline commit a9b84e5 successfully initialized and booted a fresh 1024 MiB HNS-managed NAT guest on build 17763. Use the native runner on a host without competing NAT workloads:
 
 ```powershell
-.\open-vm-lite.exe start --boot-timeout 90
-.\open-vm-lite.exe exec sudo cloud-init status --long
-.\open-vm-lite.exe exec git --version
-.\open-vm-lite.exe shell
+.\open-vm-lite.exe --home .\OpenVMLite run --memory 1024
 ```
 
-If private networking works, test the explicit experimental HNS-managed NAT backend:
+The expected provider warning can remain: HNS NAT bypasses the broken standalone NetNat CIM provider, rather than repairing it. The observed HNS NAT guest reached authenticated Bash, completed cloud-init and obtained HTTP/2 200 from github.com. See [runtime validation](#runtime-validation).
+
+For a separately initialized offline sandbox, the following migration is implemented but not yet independently verified end-to-end on LTSC 2019:
 
 ```powershell
-.\open-vm-lite.exe stop
-.\open-vm-lite.exe internet --hns-nat
-.\open-vm-lite.exe exec ip -4 route
-.\open-vm-lite.exe exec curl -I --max-time 20 https://github.com/
+.\open-vm-lite.exe --home $vmHome stop
+.\open-vm-lite.exe --home $vmHome internet --hns-nat
+.\open-vm-lite.exe --home $vmHome exec ip -4 route
+.\open-vm-lite.exe --home $vmHome exec curl -I --max-time 20 https://github.com/
 ```
 
-For a fresh sandbox use init --hns-nat instead. The migration replaces only the recorded offline HCN network/endpoint, preserves the VHDX, seed and SSH keys, and persists the chosen backend. It requires a stopped VM and no session mounts. If experimental startup fails while the VM is stopped, the CLI attempts verified cleanup and restores the previous offline mode; a running VM or uncertain cleanup requires inspection. Switching an existing standalone WinNAT-enabled sandbox is not supported. HNS creates a NAT-type network and its gateway; Open VM Lite requires the expected gateway and never readdresses an HNS NAT adapter or creates a standalone NAT for this mode. The known CIM provider-load error is tolerated in HNS mode, which can be chosen automatically during new init or explicitly selected with --hns-nat. Foreign HNS NAT/ICS networks and overlapping host routes remain blocked; if CIM is unavailable, independent standalone NAT instances cannot be enumerated. Test only on a host without other NAT workloads. Neither the HNS NAT path nor the legacy metadata fallback is confirmed on LTSC 2019 until real Windows retesting succeeds. Do not copy DLLs, reset WMI, or enable full Hyper-V to work around the provider error.
+The migration requires a stopped VM with no session mounts, preserves disk/seed/keys and replaces only the recorded offline network. Existing standalone WinNAT guests cannot switch directly to HNS NAT. A failed migration attempts verified cleanup only when stopped; inspect an uncertain state rather than deleting resources manually. HNS-managed NAT verifies its gateway and never creates a separate WinNAT instance. Foreign HCN NAT/ICS networks and overlapping routes remain protected; if NetNat CIM is unavailable, independent standalone NAT instances cannot be enumerated. Do not use this fallback alongside other NAT workloads, copy system DLLs, reset WMI or enable full Hyper-V as a workaround. See [networking troubleshooting](USER-GUIDE.md#12-troubleshooting).
 
 ### Forward development ports
 
@@ -367,12 +386,12 @@ Open VM Lite integrates with Microsoft's existing [Remote - SSH](https://marketp
 Start the VM in elevated PowerShell first. In normal PowerShell under the same Windows account as VS Code:
 
 ```powershell
-$vmHome = "$env:LOCALAPPDATA\OpenVMLite-HCS"
+$vmHome = Join-Path (Get-Location).Path "OpenVMLite"
 code --install-extension ms-vscode-remote.remote-ssh
 
 .\open-vm-lite.exe --home $vmHome code
-.\open-vm-lite.exe --home $vmHome code --status
-ssh open-vm-lite
+$registration = .\open-vm-lite.exe --home $vmHome code --status | ConvertFrom-Json
+ssh $registration.alias
 ```
 
 The default alias is registered in `%USERPROFILE%\.ssh\config` when available. Without --alias, code reuses an existing owned registration or chooses a collision-free name (open-vm-lite, then a VM-ID-based alias). Open **Remote Explorer → SSH**, refresh and select the alias printed by code or code --status. Connect in the current or a new window, then open `/workspace`. Alternatively:
@@ -384,10 +403,10 @@ The default alias is registered in `%USERPROFILE%\.ssh\config` when available. W
 The command checks the VS Code CLI and Remote - SSH installation and requests a new window at `/workspace`. This is equivalent to requesting:
 
 ```powershell
-code --new-window --remote ssh-remote+open-vm-lite /workspace
+code --new-window --remote "ssh-remote+$($registration.alias)" /workspace
 ```
 
-If the editor uses a custom `remote.SSH.configFile`, reset it to the default or register against that absolute path with `code --config`. Automatic aliases never replace an unmanaged alias or another VM’s block. Explicit --alias remains strict, and --unregister without an alias selects the owned block only; specify an alias if multiple blocks belong to this VM.
+Use the same Windows account and actual registered alias throughout. If the editor uses a custom `remote.SSH.configFile`, reset it to the default or register against that absolute path with `code --config`. Automatic aliases never replace an unmanaged alias or another VM’s block. Explicit --alias remains strict, and --unregister without an alias selects the owned block only; specify an alias if multiple blocks belong to this VM.
 
 ```powershell
 .\open-vm-lite.exe --home $vmHome code --alias debian-dev
@@ -486,7 +505,7 @@ Important start flags:
 - `--foreground`: compatibility mode, hold the HCS handle in the terminal; closing the last handle may forcibly terminate the VM.
 - `--no-serial`: omit COM1 for networked compatibility tests; incompatible with boot-log observation.
 
-At present shell, exec and forward check/start HCS before connecting, even if the guest is already running, so use elevated PowerShell. For normal unprivileged coding after the VM is started, use `ssh open-vm-lite` or VS Code directly. Code registration itself does not require HCS lifecycle access.
+At present shell, exec and forward check/start HCS before connecting, even if the guest is already running, so use elevated PowerShell. For normal unprivileged coding after the VM is started, use ordinary SSH with the registered alias or VS Code directly. Code registration itself does not require HCS lifecycle access.
 
 ## State, persistence and removal
 
@@ -495,6 +514,7 @@ Default state directory: an existing `OpenVMLite` beside the executable is reuse
 ```text
 OpenVMLite-HCS/
   state.json         # VM identity, RAM, network IDs, mounts
+  account.txt        # secret local serial credentials
   linux.vhdx         # writable guest disk
   seed.iso           # read-only NoCloud provisioning data
   id_ed25519         # private client key
@@ -520,7 +540,7 @@ if ($LASTEXITCODE -ne 0) { throw "Do not delete a live or uncleaned sandbox" }
 Remove-Item -LiteralPath $vmHome -Recurse -Force
 ```
 
-Do not use this procedure to delete the original VHDX or unrelated Windows network resources. For a failed partial init, inspect and preserve/rename the directory before retrying.
+Do not use this procedure to delete the original VHDX or unrelated Windows network resources. For a failed partial init, inspect and preserve/rename the directory before retrying. Skip SSH unregister for console-only VMs; if multiple managed aliases exist, unregister each explicitly with its original config.
 
 ## Security and limitations
 
@@ -531,7 +551,7 @@ Do not use this procedure to delete the original VHDX or unrelated Windows netwo
 - No inbound Internet publishing by default. SSH forwarding binds to loopback; SMB sharing is explicit and scoped.
 - Automatically allocated private subnet, static guest IPv4, one vCPU and a 256–2048 MiB RAM cap. No guaranteed concurrent Internet-enabled VMs, live resize, disk quota, snapshots or idle shutdown.
 - Do not run lifecycle commands concurrently. Do not manually reset HNS or remove foreign WinNAT instances.
-- HCS/HCN and guest compatibility vary by OS build; LTSC 2019 is not yet certified. Windows support/security lifecycle and editor compatibility must be evaluated separately.
+- HCS/HCN and guest compatibility vary by OS build; the observed LTSC 2019 configuration is not a universal certification. Windows support/security lifecycle and editor compatibility must be evaluated separately.
 
 ## Troubleshooting
 
@@ -561,14 +581,14 @@ Earlier Windows 19045 logs isolated unsupported legacy CPU scheduling and reused
 
 ```powershell
 .\open-vm-lite.exe --home $vmHome network-info
-Get-NetNat
+.\open-vm-lite.exe network-doctor
 Get-NetAdapter -IncludeHidden
 Get-NetRoute -AddressFamily IPv4
 $info = .\open-vm-lite.exe --home $vmHome network-info | ConvertFrom-Json
 Test-NetConnection $info.guest_ip -Port 22
-ssh open-vm-lite ip -4 route
-ssh open-vm-lite getent ahostsv4 github.com
-ssh open-vm-lite curl -I --max-time 20 https://github.com/
+.\open-vm-lite.exe --home $vmHome exec ip -4 route
+.\open-vm-lite.exe --home $vmHome exec getent ahostsv4 github.com
+.\open-vm-lite.exe --home $vmHome exec curl -I --max-time 20 https://github.com/
 ```
 
 Use the generated alias only after registration; otherwise run the equivalent commands through exec. If an overlapping route is reported, inspect the named adapter/index. Open VM Lite identifies its own adapter through the HCN management InterfaceGuid, not a potentially truncated friendly name. Resolve conflicts without deleting other applications' NAT or routes. Use --offline for a new sandbox if Internet NAT is unavailable.
@@ -687,6 +707,27 @@ The existing release image is not rebuilt by Windows CI. Rebuilding from current
 ### Automated checks
 
 The Windows CI builds the MSVC target, runs formatting, Clippy, Rust tests, HCS/HCN schema checks, optional deployment-script parsing, native Windows API/WMI query tests, doctor JSON smoke test, Rust route/NAT/legacy HNS ownership regressions and CLI help checks. Linux CI runs guest installer regressions. The optional HCS runtime probe requires a suitable hypervisor-capable Windows runner; passing static checks does not establish runtime compatibility.
+
+### Runtime validation
+
+#### Observed LTSC 2019 baseline — December 12, 2026
+
+| Item | Recorded evidence |
+| --- | --- |
+| Source baseline | [a9b84e5](https://github.com/hdsme/open-vm-lite/commit/a9b84e5) |
+| Host | Windows 10 Enterprise LTSC 2019 x64, build 17763; Intel Core i5-7200U, 4 logical processors |
+| Virtualization | Active Windows hypervisor, VirtualMachinePlatform, vmcompute/hns; no full Hyper-V management tools |
+| Guest | Prepared Debian 12 VHDX, 1 vCPU, configured 1024 MiB demand-commit RAM |
+| Network | Auto -> HNS NAT on NetNat 0x80041013; allocated 192.168.230.0/24, host .1, guest .2 |
+| Boot | Native run reached developer@open-vm-lite:/workspace via authenticated SSH |
+| Provisioning | cloud-init status: done; DataSourceNoCloud [seed=/dev/sr0][dsmode=net] |
+| Toolchain | git version 2.39.5 |
+| IPv4 | ping 8.8.8.8: 3/3 replies, 0% loss, 26.330 ms mean RTT |
+| HTTPS | curl -I --max-time 15 https://github.com: HTTP/2 200 |
+
+These observations come from the maintainer's Windows/guest terminal logs, not a full automated smoke run. A separate console-only VM also booted to early systemd. At one host sampling instant, two vmmem processes reported working sets of 479.10 and 806.11 MiB; two vmwp processes reported 17.20 and 15.88 MiB. PID-to-VM mapping was not established, so these numbers cannot be assigned to the networked guest or used to quantify savings, peak use or memory reclaim. No raw serial credentials, cookies or machine-specific identifiers are included.
+
+Still open: isolated one-VM idle/load/release measurements, full VS Code Server UI, SMB, port forwarding, command-mode exit status on Windows, persistence across stop/start and reboot, offline-to-Internet migration and multiple-host regression. HNS NAT remains experimental outside this observed configuration.
 
 ### Real Windows smoke test
 

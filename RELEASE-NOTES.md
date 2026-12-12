@@ -1,12 +1,12 @@
 # Open VM Lite 1.0.0 — Native HCS
 
-**Experimental pre-release.** Replaces the previous Hyper-V management backend with native HCS/HCN. Windows 10 Pro build 19045 successfully created and started a 512 MiB VHDX-backed VM without Hyper-V management. Full guest boot, serial login, HCN networking, persistent lifecycle, SSH, mounts and Windows LTSC 1809 compatibility still require Windows end-to-end verification.
+**Experimental release, core runtime verified.** Native HCS/HCN replaces the previous Hyper-V management backend. Successful Debian boot, authenticated SSH and outbound HTTPS have been observed on Windows 10 Pro 19045 and, as of December 12, 2026, Enterprise LTSC 2019 build 17763 with automatic HNS NAT. Full editor, mount, restart and memory benchmarks remain open. Earlier sections below are historical snapshots, not the current verification status.
 
 - Native HCS persistent lifecycle, no application daemon.
-- Dedicated HCN internal network, default internet NAT, no WSL/Docker network reuse.
+- Dedicated HCN private network, automatic WinNAT/HNS NAT, no WSL/Docker network reuse.
 - SSH coding shell, exec, port forwarding, CIFS mounts and VS Code SSH config.
 - COM1 live logs and interactive serial terminal; optional network-free console-only VM.
-- Fixed 256–2048 MiB memory (512 MiB default), 1 vCPU.
+- Configured 256–2048 MiB demand-commit RAM cap (512 MiB default), 1 vCPU.
 - Portable Windows EXE with static MSVC CRT. Same-version Windows assets are overwritten by CI.
 
 ## Download and run
@@ -17,11 +17,9 @@ Run elevated Windows PowerShell:
 
     .\open-vm-lite.exe doctor
     .\open-vm-lite.exe hcs-check
-    .\open-vm-lite.exe init --memory 512
-    .\open-vm-lite.exe start --boot-timeout 90
-    .\open-vm-lite.exe shell
+    .\open-vm-lite.exe --home .\OpenVMLite run --memory 1024
 
-The serial password is generated automatically at init and saved to protected account.txt and seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See README for setup, cleanup, networking, mount security and the real Windows smoke-test script.
+The serial password is generated automatically at init and saved to protected account.txt and seed/guest cloud-init data; keep it secret. SSH password authentication stays disabled. Use console --interactive for a local serial login or init --console-only with a separate --home to bypass HCN entirely. See [README](README.md) and the [detailed user guide](USER-GUIDE.md) for setup, cleanup, networking, mount security and the real Windows smoke-test script.
 
 Do not enable Hyper-V-All or WSL for this backend. The included enable-host.ps1 only enables VirtualMachinePlatform and OpenSSH if needed. The app does not change optional features automatically. The CLI is not Authenticode signed. Debian packages are subject to their respective licenses; see the repository guest package/source manifests and Debian cloud image archive.
 
@@ -115,3 +113,12 @@ Persistent HCS VM memory now uses schema 2.1 AllowOvercommit=true and EnableDefe
 ### LTSC inventory crash containment and console-only boot
 
 Isolated HCN and WinNAT read-only queries now use the same bounded worker design as legacy HNS. NetNat's exact provider-load failure is remembered only for the current invocation, preventing repeated failing queries; COM enumeration errors are converted to plain HRESULTs before apartment teardown. Added HCS stage diagnostics. Newly generated console-only seeds mask wait-online after initial provisioning, avoiding subsequent waits without a NIC; the first boot with the existing image can still wait for the original timeout. No image rebuild or existing guest disk modification. Actual Windows validation remains required.
+
+
+### LTSC 2019 core runtime verified — December 12, 2026
+
+Maintainer terminal logs for baseline a9b84e5 confirm a clean native run with a 1024 MiB cap on Windows 10 Enterprise LTSC 2019 (17763), i5-7200U. NetNat still returned 0x80041013; automatic HNS NAT and the isolated legacy worker succeeded. The selected /24 was 192.168.230.0/24, and Bash opened in /workspace. ICMP reached 8.8.8.8 (3/3 replies, mean RTT 26.330 ms); github.com returned HTTP/2 200; cloud-init reported done with NoCloud seed, and Git reported 2.39.5.
+
+A host sample contained two vmmem processes (479.10 and 806.11 MiB working sets) and two vmwp processes (17.20 and 15.88 MiB); attribution was not established. The demand-commit configuration is boot-verified, not a quantified RAM saving or memory-reclaim benchmark. Restart/reboot, full VS Code Server, SMB, forwarding, migration and one-VM memory measurements remain to be tested. The published Debian image is unchanged.
+
+Added USER-GUIDE.md as a detailed operator reference and included it in the portable Windows ZIP. README now distinguishes observed behavior, historical failures and unverified features.
