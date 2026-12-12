@@ -10,9 +10,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot 'open-vm-lite.exe'),
-    [string]$Image = (Join-Path $PSScriptRoot 'debian12.vhdx'),
-    [string]$HomePath = (Join-Path $PSScriptRoot 'OpenVMLite'),
+    [string]$Exe,
+    [string]$Image,
+    [string]$HomePath,
     [ValidateRange(256,2048)][int]$Memory = 512,
     [ValidateSet('Auto','WinNat','HnsNat','Offline','ConsoleOnly')][string]$Network = 'Auto',
     [ValidateRange(0,300)][int]$BootTimeout = 90,
@@ -21,6 +21,24 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Resolve defaults in the script body, not while binding parameters.
+# Windows PowerShell 5.1 can evaluate parameter defaults before PSScriptRoot
+# is populated. Explicit relative paths still resolve against the caller's CWD.
+$deployRoot = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($deployRoot)) {
+    if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        $deployRoot = Split-Path -Parent $PSCommandPath
+    } elseif (-not [string]::IsNullOrWhiteSpace($MyInvocation.MyCommand.Path)) {
+        $deployRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+    } else {
+        throw 'Cannot determine deploy.ps1 directory. Save and run the script as a file.'
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Exe)) { $Exe = Join-Path $deployRoot 'open-vm-lite.exe' }
+if ([string]::IsNullOrWhiteSpace($Image)) { $Image = Join-Path $deployRoot 'debian12.vhdx' }
+if ([string]::IsNullOrWhiteSpace($HomePath)) { $HomePath = Join-Path $deployRoot 'OpenVMLite' }
+
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {

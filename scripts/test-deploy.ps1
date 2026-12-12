@@ -30,3 +30,44 @@ if ($scriptText -notmatch 'account.txt' -or $scriptText -match '--save-account|-
     throw 'Deployment must delegate credential persistence to the native CLI'
 }
 Write-Host 'PASS: deploy mode compatibility and native account persistence contract'
+
+# Exercise the actual param block and path initialization in a separate
+# Windows PowerShell -File invocation. Stop before admin checks or host actions.
+$boundary = '$identity = [Security.Principal.WindowsIdentity]::GetCurrent()'
+$index = $scriptText.IndexOf($boundary, [StringComparison]::Ordinal)
+if ($index -lt 0) { throw 'Missing deployment preflight boundary' }
+$root = Join-Path ([IO.Path]::GetTempPath()) ('ovml deploy path test ' + [guid]::NewGuid().ToString('N'))
+$scriptDir = Join-Path $root 'portable'
+$callerDir = Join-Path $root 'caller'
+$fixture = Join-Path $scriptDir 'deploy.ps1'
+New-Item -ItemType Directory -Path $scriptDir,$callerDir | Out-Null
+try {
+    $probe = $scriptText.Substring(0,$index) + @'
+
+[pscustomobject]@{ Exe=$Exe; Image=$Image; HomePath=$HomePath } | ConvertTo-Json -Compress
+'@
+    Set-Content -LiteralPath $fixture -Value $probe -Encoding UTF8
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    Push-Location -LiteralPath $callerDir
+    try {
+        $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fixture
+        if ($LASTEXITCODE -ne 0) { throw 'Default deployment path binding failed' }
+        $paths = ($output | Out-String) | ConvertFrom-Json
+        foreach ($pair in @(
+            @{Actual=$paths.Exe; Expected=(Join-Path $scriptDir 'open-vm-lite.exe')},
+            @{Actual=$paths.Image; Expected=(Join-Path $scriptDir 'debian12.vhdx')},
+            @{Actual=$paths.HomePath; Expected=(Join-Path $scriptDir 'OpenVMLite')}
+        )) {
+            if ($pair.Actual -ne $pair.Expected) { throw "Default path mismatch: $($pair.Actual)" }
+        }
+        $output = & $powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $fixture -Exe '.\custom.exe' -Image '.\custom.vhdx' -HomePath '.\custom-home'
+        if ($LASTEXITCODE -ne 0) { throw 'Explicit deployment path binding failed' }
+        $paths = ($output | Out-String) | ConvertFrom-Json
+        if ($paths.Exe -ne '.\custom.exe' -or $paths.Image -ne '.\custom.vhdx' -or $paths.HomePath -ne '.\custom-home') {
+            throw 'Explicit deployment paths were unexpectedly replaced'
+        }
+    } finally { Pop-Location }
+} finally {
+    Remove-Item -LiteralPath $root -Recurse -Force
+}
+Write-Host 'PASS: deployment default and explicit paths under Windows PowerShell 5.1 -File'
