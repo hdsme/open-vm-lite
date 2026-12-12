@@ -1,5 +1,5 @@
 mod hcs;
-mod host_bridge;
+mod host;
 mod runtime;
 mod seed;
 mod vscode;
@@ -177,7 +177,6 @@ struct Mount {
     share: String,
 }
 use hcs::network::{GUEST, HOST};
-use host_bridge::run as host;
 fn normal_path(path: &Path) -> Result<PathBuf> {
     let full = fs::canonicalize(path)?;
     let text = full.to_str().context("path is not Unicode")?;
@@ -385,7 +384,7 @@ fn init(
         bail!("Debian VHDX not found: {}", image.display());
     }
     // Fail before generating keys, touching state or copying the guest disk.
-    host_bridge::preflight(memory)?;
+    host::preflight(memory)?;
     hcs::check()?;
     let (name, mut network) = runtime::identity(internet)?;
     network.hns_nat = hns_nat;
@@ -399,7 +398,7 @@ fn init(
     if !console_only {
         runtime::net_host("network_preflight", &s)?;
     } else {
-        host("ssh_preflight", &[])?;
+        host::ssh_preflight()?;
     }
     let password = runtime::password()?;
     fs::create_dir_all(home)?;
@@ -609,16 +608,13 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
     if adapter_guid.is_empty() {
         bail!("HCN management interface missing");
     }
-    host(
-        "share",
-        &[
-            ("CS_NETWORK", &s.network.name),
-            ("CS_INTERFACE_GUID", &adapter_guid),
-            ("CS_SHARE", &share),
-            ("CS_ACCOUNT", &account),
-            ("CS_SOURCE", source.to_str().context("source path")?),
-            ("CS_RO", if ro { "1" } else { "0" }),
-        ],
+    host::share(
+        &s.network,
+        &adapter_guid,
+        &share,
+        &account,
+        source.to_str().context("source path")?,
+        ro,
     )?;
     // Password entered directly at the guest CIFS prompt, never stored by host CLI.
     let (domain, username) = account.split_once('\\').unwrap_or(("", &account));
@@ -646,10 +642,7 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
             .arg(command),
     );
     if let Err(e) = result {
-        let _ = host(
-            "unshare",
-            &[("CS_NETWORK", &s.network.name), ("CS_SHARE", &share)],
-        );
+        let _ = host::unshare(&s.network, &share);
         return Err(e);
     }
     s.mounts.push(Mount { target, share });
@@ -728,7 +721,7 @@ fn main() -> Result<()> {
         })
         .unwrap_or_else(|| PathBuf::from(".open-vm-lite-hcs"));
     match cli.command {
-        Action::Doctor => println!("{}", host("doctor", &[])?),
+        Action::Doctor => println!("{}", host::doctor()?),
         Action::HcsSchema { console_only } => println!(
             "{}",
             serde_json::to_string_pretty(&hcs::schema_example(console_only)?)?
@@ -795,10 +788,7 @@ fn main() -> Result<()> {
             runtime::stop(&s, force)?;
             // Remove session-only shares after stopping; retain failed records for retry.
             while let Some(m) = s.mounts.last() {
-                host(
-                    "unshare",
-                    &[("CS_NETWORK", &s.network.name), ("CS_SHARE", &m.share)],
-                )?;
+                host::unshare(&s.network, &m.share)?;
                 s.mounts.pop();
                 save(&home, &s)?;
             }
@@ -902,13 +892,7 @@ fn main() -> Result<()> {
                     ),
                 )?;
             }
-            host(
-                "unshare",
-                &[
-                    ("CS_NETWORK", &s.network.name),
-                    ("CS_SHARE", &s.mounts[i].share),
-                ],
-            )?;
+            host::unshare(&s.network, &s.mounts[i].share)?;
             s.mounts.remove(i);
             save(&home, &s)?;
         }

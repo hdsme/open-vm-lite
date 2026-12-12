@@ -178,7 +178,7 @@ pub fn probe(
     }
     #[cfg(windows)]
     {
-        crate::host_bridge::preflight(memory)?;
+        crate::host::preflight(memory)?;
         native::probe(memory, image, start, boot_timeout)
     }
     #[cfg(not(windows))]

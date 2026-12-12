@@ -523,14 +523,9 @@ mod windows {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let legacy = crate::host(
-            "network_legacy",
-            &[("CS_NETWORK", &n.name), ("CS_NETWORK_ID", &n.network_id)],
-        );
+        let legacy = crate::host::legacy_network(n);
         match legacy {
-            Ok(raw) => {
-                let v: Value = serde_json::from_str(&raw)
-                    .context("Invalid legacy HNS response")?;
+            Ok(v) => {
                 if !v.is_null() {
                     if let Some(guid) = legacy_management_interface(&v, n)? {
                         return Ok(Some(guid));

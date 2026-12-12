@@ -89,3 +89,8 @@ All new init modes now enable serial login and save account.txt automatically, w
 ### Host transport and native HCS preflight
 
 Fix Windows error 206 caused by passing a 36,924-character encoded PowerShell helper through CreateProcessW. The embedded helper now travels over stdin with a bounded bootstrap, explicit UTF-8 output, child exit-status propagation and a System32 PowerShell path. HCS preflight for init, start, diagnostics and probes now uses native Windows APIs (token membership, RtlGetVersion, GlobalMemoryStatusEx, service control manager and CPUID). Existing HCN, WinNAT, HNS NAT and SMB ownership checks remain intact. Added large-script, encoding, exit-status, native-query and doctor regression coverage to Windows CI. No guest VHDX or state format changes. Windows runtime validation remains required.
+
+
+### Native host runtime (no embedded PowerShell)
+
+Removed src/host.ps1, host_bridge.rs and the obsolete PowerShell host regression script. Native Rust host modules now perform preflight, diagnostics, IP Helper gateway/route management, legacy read-only HNSCall enumeration, WMI COM WinNAT/SMB provider calls and scoped Firewall COM rule management. New Rust regression tests cover route conflicts, HNS responses, foreign NAT and managed identities. Windows CI validates native doctor JSON and local COM/Win32 queries. The default WinNAT path still requires the Windows NetNat provider; explicit experimental HNS NAT only tolerates the known provider-load HRESULT. The legacy HNS ABI and actual WinNAT creation, IP configuration, SMB/firewall and LTSC guest connectivity require real Windows runtime validation. Deployment scripts remain optional; no guest VHDX or persisted state change.

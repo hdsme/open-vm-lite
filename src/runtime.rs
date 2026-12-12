@@ -29,25 +29,13 @@ pub fn adapter_guid(s: &State) -> Result<String> {
         bail!("HCN runtime requires Windows")
     }
 }
-pub fn net_host(action: &str, s: &State) -> Result<String> {
-    let guid = if matches!(action, "network_preflight" | "network_host") {
-        adapter_guid(s)?
-    } else {
-        String::new()
-    };
-    if action == "network_host" && guid.is_empty() {
-        bail!("HCN management interface missing");
+pub fn net_host(action: &str, s: &State) -> Result<()> {
+    match action {
+        "network_preflight" => host::network_preflight(&s.network, &adapter_guid(s)?),
+        "network_host" => host::network_host(&s.network, &adapter_guid(s)?),
+        "network_cleanup" => host::network_cleanup(&s.network),
+        _ => bail!("Unknown network action: {action}"),
     }
-    host(
-        action,
-        &[
-            ("CS_NETWORK", &s.network.name),
-            ("CS_NETWORK_ID", &s.network.network_id),
-            ("CS_HNS_NAT", if s.network.hns_nat { "1" } else { "0" }),
-            ("CS_INTERFACE_GUID", &guid),
-            ("CS_INTERNET", if s.network.internet { "1" } else { "0" }),
-        ],
-    )
 }
 pub fn start(
     home: &Path,
@@ -68,7 +56,7 @@ pub fn start(
                 p["State"]
             );
         }
-        crate::host_bridge::preflight(s.memory)?;
+        crate::host::preflight(s.memory)?;
         if s.network.hns_nat {
             eprintln!("Experimental HNS-managed NAT: if NetNat CIM is unavailable, foreign standalone NAT instances cannot be enumerated. Use only on a host without other NAT workloads.");
         }
@@ -215,7 +203,7 @@ pub fn diagnose(home: &Path, s: &State) -> Result<Value> {
         if status(s)?["State"] != "Stopped" {
             bail!("Stop sandbox before diagnosing HCS create")
         }
-        crate::host_bridge::preflight(s.memory)?;
+        crate::host::preflight(s.memory)?;
         let network = if s.console_only {
             None
         } else {
