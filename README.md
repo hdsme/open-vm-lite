@@ -107,7 +107,7 @@ flowchart TB
 
 HCS handles are managed with Rust RAII. The default persistent VM does not terminate when the CLI closes its handle. HCN resources are verified against recorded IDs, names, owners and network membership. Before restarting a stopped VM, only the recorded endpoint is recreated to avoid stale switch attachments.
 
-The native Rust host layer configures only the verified management interface and named NAT. IP Helper APIs resolve the interface GUID, enumerate routes and configure the gateway. WMI COM accesses Windows diagnostic, WinNAT and SMB providers; firewall rules use INetFwPolicy2. Legacy HNS metadata uses dynamically resolved HNSCall. No host PowerShell process or embedded script is needed. The IP Helper-created gateway is an active configuration that is rechecked and restored at sandbox start; it is not assumed to survive a Windows reboot. HNS-managed gateways are verified, not readdressed. HCS preflight uses native token, OS, RAM, SCM and CPUID queries. The CLI still uses Windows OpenSSH and standard Windows account/ACL utilities. Optional deployment and smoke-test scripts are independent of the executable.
+The native Rust host layer configures only the verified management interface and named NAT. IP Helper APIs resolve the interface GUID, enumerate routes and configure the gateway. WMI COM accesses Windows diagnostic, WinNAT and SMB providers; firewall rules use INetFwPolicy2. NAT discovery uses public HCN v2 APIs. Optional legacy HNS metadata uses dynamically resolved HNSCall in a bounded, read-only child process; a native access violation returns a diagnostic error to the parent instead of crashing deployment. No host PowerShell process or embedded script is needed. The IP Helper-created gateway is an active configuration that is rechecked and restored at sandbox start; it is not assumed to survive a Windows reboot. HNS-managed gateways are verified, not readdressed. HCS preflight uses native token, OS, RAM, SCM and CPUID queries. The CLI still uses Windows OpenSSH and standard Windows account/ACL utilities. Optional deployment and smoke-test scripts are independent of the executable.
 
 ### Relationship to other approaches
 
@@ -177,7 +177,7 @@ Download [deploy.ps1](https://github.com/hdsme/open-vm-lite/releases/download/v1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy.ps1
 ```
 
-The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and registers the Remote SSH alias. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. Every new `init` automatically enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. Use the matching updated executable with automatic account.txt creation. An existing VM without account.txt is reused without resetting or reissuing the old password.
+The script prepares VirtualMachinePlatform and OpenSSH when required, starts host services, initializes or resumes `OpenVMLite/`, starts the guest, verifies SSH/provisioning/Internet and attempts optional Remote SSH registration; an SSH config failure is a warning, not a failed VM deployment. If a restart is required, it exits 3010; restart manually and rerun. It never deletes state or forces shutdown. Every new `init` automatically enables local serial login and saves credentials without printing the password. New serial credentials are saved to the ACL-restricted `OpenVMLite/account.txt` before boot; this file contains a plaintext local serial password, not an SSH password. Keep it private and out of version control. Use the matching updated executable with automatic account.txt creation. An existing VM without account.txt is reused without resetting or reissuing the old password.
 
 For LTSC 2019, first test private networking with `-Network Offline`. To opt into experimental HNS NAT use `-Network HnsNat` on a fresh sandbox, or after gracefully stopping the existing offline VM. Default Auto reuses an existing backend. For a new VM, it prefers WinNAT and tries experimental HNS NAT only for the known NetNat provider-load HRESULT 0x80041013. Explicit -Network WinNat disables fallback. Other errors fail closed; there is no silent offline fallback. Use `-Memory 1024` for a fresh editor VM if the host has sufficient RAM, `-SkipCode` to skip registration, or `-OpenShell` to enter the guest after checks. `-HomePath` selects another state directory. Full LTSC network runtime remains unverified.
 
@@ -250,6 +250,25 @@ Use `exit` to leave the SSH shell without stopping the VM.
 
 Both retain the disk and keys. Stop gracefully shuts down the guest and removes session-only SMB shares. Down additionally removes the owned NAT and HCN network/endpoint. Force is an explicit emergency option that may lose unsaved data.
 
+## Native one-command runner
+
+After VirtualMachinePlatform and OpenSSH are installed and the hypervisor is active, open an elevated terminal. The native CLI starts existing HNS/vmcompute services as needed, without enabling Windows features, modifying startup policy or rebooting:
+
+```powershell
+.\open-vm-lite.exe --home .\OpenVMLite run --memory 1024
+.\open-vm-lite.exe --home .\OpenVMLite run -- ls -la
+.\open-vm-lite.exe --home .\OpenVMLite run
+```
+
+Run initializes only when state is absent; otherwise it reuses the recorded disk, network and RAM cap. Existing settings cannot be silently changed by run. Bash starts in /workspace, exit leaves the VM running, and command mode propagates the SSH/guest exit code. Console-only run opens COM1 and does not support remote command arguments. No VS Code or PowerShell registration is required for ordinary CLI use. Use deploy.ps1 once if Windows prerequisites are missing.
+
+A previous NAT instance may still block a new sandbox: Windows WinNAT supports one standalone internal NAT prefix. Run first reuses an existing VM rather than creating another network; for a different VM use network-doctor to inspect the conflict and down with the original owner's --home. No foreign NAT is automatically removed or adopted. Simultaneous Internet-enabled VMs and shared NAT are not implemented.
+
+```powershell
+.\open-vm-lite.exe network-doctor
+.\open-vm-lite.exe --home "C:\path\to\original\OpenVMLite" down
+```
+
 ## Memory allocation
 
 `init --memory 1024` sets the maximum guest-visible RAM to 1024 MiB, not a request to pin 1 GiB of physical host RAM at startup. Persistent VM creation now uses HCS schema 2.1 with AllowOvercommit and EnableDeferredCommit. Pages are backed by Windows virtual memory and charged on access. The host preflight reserves 1152 MiB plus an estimated boot budget of min(cap, 512 MiB), and separately checks available Windows commit capacity for the full cap plus reserve. This is a conservative admission heuristic, not a guaranteed working-set size.
@@ -301,7 +320,7 @@ The migration creates/reuses the named NAT, records its ownership and configures
 
 On Windows 10 Enterprise LTSC 2019 build 17763.9623 with VirtualMachinePlatform enabled and all separate Hyper-V features disabled, an HCS probe created and started a 512 MiB VM, loaded Debian 6.1, mounted ext4 and reached early systemd. The no-NIC probe waited for network-online and did not verify a complete userspace boot. Offline init succeeded; networked start failed to resolve a management adapter. NetNat CIM returned 0x80041013 even with the WinNAT driver running.
 
-The HCN query now requests schema 2.0 with Detailed (Flags=1). If the detailed HCN response lacks host-port allocation data, the CLI reads the same network by exact ID/name through the legacy HNSCall API in vmcompute.dll (read-only, dynamically resolved). It checks explicit management port allocation and interface GUID, not adapter name. Errors include the last HCN/HNS properties before rollback. Actual legacy adapter creation remains to be tested. HNSCall is an undocumented legacy ABI; the CLI fails closed if it is unavailable. See [Microsoft HCN schema](https://learn.microsoft.com/en-us/virtualization/api/hcn/hns_schema) and [hcsshim HCN queries](https://github.com/microsoft/hcsshim/blob/main/hcn/hcn.go).
+The HCN query now requests schema 2.0 with Detailed (Flags=1). If the detailed HCN response lacks host-port allocation data, the CLI queries the same network by exact ID/name via a read-only legacy HNS worker in a separate process. The worker has a 20-second timeout and reports native failures such as 0xC0000005 without crashing the parent. HNS NAT preflight no longer calls legacy HNSCall: it uses HCN network enumeration and checks NAT/ICS conflicts. It checks explicit management port allocation and interface GUID, not adapter name. Errors include the last HCN/HNS properties before rollback. Actual legacy adapter creation remains to be tested. HNSCall is an undocumented legacy ABI; the CLI fails closed if it is unavailable. See [Microsoft HCN schema](https://learn.microsoft.com/en-us/virtualization/api/hcn/hns_schema) and [hcsshim HCN queries](https://github.com/microsoft/hcsshim/blob/main/hcn/hcn.go).
 
 First retry an existing offline sandbox without reinitializing:
 
@@ -350,7 +369,7 @@ code --install-extension ms-vscode-remote.remote-ssh
 ssh open-vm-lite
 ```
 
-The default alias is registered in `%USERPROFILE%\.ssh\config`. Open **Remote Explorer → SSH**, refresh and select **open-vm-lite**. Connect in the current or a new window, then open `/workspace`. Alternatively:
+The default alias is registered in `%USERPROFILE%\.ssh\config` when available. Without --alias, code reuses an existing owned registration or chooses a collision-free name (open-vm-lite, then a VM-ID-based alias). Open **Remote Explorer → SSH**, refresh and select the alias printed by code or code --status. Connect in the current or a new window, then open `/workspace`. Alternatively:
 
 ```powershell
 .\open-vm-lite.exe --home $vmHome code --open
@@ -362,14 +381,14 @@ The command checks the VS Code CLI and Remote - SSH installation and requests a 
 code --new-window --remote ssh-remote+open-vm-lite /workspace
 ```
 
-If the editor uses a custom `remote.SSH.configFile`, reset it to the default or register against that absolute path with `code --config`. If an old dedicated SSH config already has an unmanaged alias of the same name, inspect it and remove that entry yourself or choose a different alias.
+If the editor uses a custom `remote.SSH.configFile`, reset it to the default or register against that absolute path with `code --config`. Automatic aliases never replace an unmanaged alias or another VM’s block. Explicit --alias remains strict, and --unregister without an alias selects the owned block only; specify an alias if multiple blocks belong to this VM.
 
 ```powershell
 .\open-vm-lite.exe --home $vmHome code --alias debian-dev
 .\open-vm-lite.exe --home $vmHome code --alias debian-dev --unregister
 ```
 
-Registration is idempotent and scoped by sandbox ownership. It preserves unrelated config text and existing Windows file ACLs, refuses exact duplicate aliases or foreign owners, and does not edit VS Code settings. Included files are not recursively checked for duplicates; complex Include/Match/wildcard rules require verification with `ssh -G open-vm-lite`.
+Registration is idempotent and scoped by sandbox ownership. It preserves unrelated config text and existing Windows file ACLs, refuses explicit duplicate aliases or foreign owners, and does not edit VS Code settings. Included files are not recursively checked for duplicates; complex Include/Match/wildcard rules require verification with `ssh -G open-vm-lite`.
 
 ### VS Code settings
 
@@ -441,7 +460,9 @@ Run `open-vm-lite.exe --help` or `open-vm-lite.exe <command> --help` for authori
 | `internet [--hns-nat]` | Enable Internet; explicit experimental HNS migration for a stopped offline guest |
 | `network-info` | Inspect recorded HCN network and endpoint |
 | `console [--seconds N] [--interactive]` | COM1 logs or interactive serial |
-| `code` | Register Remote SSH alias |
+| `run [--memory N] [-- command args...]` | Initialize if needed, start, and enter Bash or execute a Linux command |
+| `network-doctor` | Read-only inventory of HCN networks and WinNAT; provider errors are explicit |
+| `code` | Register/reuse a collision-free Remote SSH alias |
 | `code --open` | Register and request remote VS Code window |
 | `code --status` | Read registration metadata as JSON |
 | `code --unregister` | Remove this sandbox's managed alias |
@@ -463,7 +484,7 @@ At present shell, exec and forward check/start HCS before connecting, even if th
 
 ## State, persistence and removal
 
-Default state directory: `%LOCALAPPDATA%\OpenVMLite-HCS`.
+Default state directory: an existing `OpenVMLite` beside the executable is reused, otherwise `%LOCALAPPDATA%\OpenVMLite-HCS`. If both contain state, explicitly select --home. Fresh CLI init/run defaults to LocalAppData unless --home or OPEN_VM_LITE_HOME is set.
 
 ```text
 OpenVMLite-HCS/

@@ -112,12 +112,30 @@ fn nat_session() -> Result<Wmi> {
     Wmi::connect(r"ROOT\StandardCimv2")
 }
 
-fn legacy_nat(n: &Network) -> Result<Option<Value>> {
-    super::select_legacy_network(n, legacy::networks()?, true)
+/// Read-only inventory; provider failures remain distinguishable from an empty list.
+pub fn network_diagnostics() -> Result<Value> {
+    admin()?;
+    let hcn = match crate::hcs::network::all_networks() {
+        Ok(rows) => json!({"available":true,"networks":rows}),
+        Err(e) => json!({"available":false,"error":format!("{e:#}")}),
+    };
+    let nat = match (|| -> Result<Vec<Nat>> { read_nats(&nat_session()?) })() {
+        Ok(rows) => {
+            json!({"available":true,"instances":rows.iter().map(|n|json!({"name":n.name,"prefix":n.prefix})).collect::<Vec<_>>()})
+        }
+        Err(e) => {
+            json!({"available":false,"error":format!("{e:#}"),"provider_load_failure":wmi::provider_load_failure(&e)})
+        }
+    };
+    Ok(
+        json!({"hcn":hcn,"winnat":nat,"note":"Read-only; stop/down a conflicting sandbox using its original state home. No network resources changed."}),
+    )
 }
 
 fn check_hns_nat(n: &Network) -> Result<()> {
-    let owned = legacy_nat(n)?;
+    // Never invoke the undocumented HNSCall in the main process. HCN v2 is
+    // available on build 17763 and can identify foreign NAT/ICS networks.
+    let owned = super::select_hcn_nat(n, &crate::hcs::network::all_networks()?)?;
     let result = (|| -> Result<Vec<Nat>> {
         let wmi = nat_session()?;
         read_nats(&wmi)
@@ -128,9 +146,21 @@ fn check_hns_nat(n: &Network) -> Result<()> {
         Err(e) => return Err(e),
     };
     if !nats.is_empty() && owned.is_none() {
-        bail!("Foreign or unverifiable standalone NAT configuration");
+        bail!("Foreign or unverifiable standalone NAT configuration; stop/down the owning sandbox before retrying");
     }
-    validate_nats(n, &nats, owned.as_ref().and_then(|v| v["NatName"].as_str()))?;
+    // Only the optional NAT-name correlation for a verified existing network
+    // needs legacy metadata. It runs in an isolated, read-only worker.
+    let legacy_name = if nats.iter().any(|nat| nat.name != n.name) {
+        match owned.as_ref().and_then(|row| row["NatName"].as_str()) {
+            Some(name) => Some(name.to_owned()),
+            None => legacy::owned_network(n)?["NatName"]
+                .as_str()
+                .map(str::to_owned),
+        }
+    } else {
+        None
+    };
+    validate_nats(n, &nats, legacy_name.as_deref())?;
     Ok(())
 }
 
@@ -269,6 +299,8 @@ pub fn network_cleanup(n: &Network) -> Result<()> {
         bail!("Managed NAT prefix or identity mismatch; refusing deletion");
     }
     if let Some(nat) = owned.first() {
+        super::assert_network_prefixes(n, &crate::hcs::network::all_networks()?)?;
+        crate::hcs::network::exists(n)?;
         wmi.delete(&nat.path)?;
     }
     Ok(())

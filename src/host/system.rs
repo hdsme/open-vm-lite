@@ -12,7 +12,12 @@ fn memory_preflight(guest_mb: u32, available_mb: u64) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub use native::{preflight, preflight_deferred};
+pub use native::{preflight, preflight_deferred, prepare_runtime};
+
+#[cfg(not(windows))]
+pub fn prepare_runtime(_: bool) -> Result<()> {
+    bail!("HCS runtime requires Windows")
+}
 
 #[cfg(not(windows))]
 pub fn preflight_deferred(_memory: u32) -> Result<()> {
@@ -41,8 +46,10 @@ mod native {
         },
         System::{
             Services::{
-                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
-                SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+                StartServiceW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+                SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
+                SERVICE_STOPPED,
             },
             SystemInformation::{
                 GetSystemDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX, OSVERSIONINFOW,
@@ -143,7 +150,7 @@ mod native {
 
     // __cpuid required unsafe on the minimum supported Rust toolchain.
     #[allow(unused_unsafe)]
-    fn preflight_system() -> Result<()> {
+    fn check_platform() -> Result<()> {
         if !is_admin()? {
             bail!("Run as Administrator for HCS VM creation.");
         }
@@ -154,10 +161,69 @@ mod native {
         if unsafe { std::arch::x86_64::__cpuid(1) }.ecx & (1 << 31) == 0 {
             bail!("Windows hypervisor is not active.");
         }
+        Ok(())
+    }
+    fn preflight_system() -> Result<()> {
+        check_platform()?;
         if service_status("vmcompute")? != Some(SERVICE_RUNNING) {
             bail!("Host Compute Service (vmcompute) is not running.");
         }
         Ok(())
+    }
+    fn ensure_service(name: &str) -> Result<()> {
+        let status = service_status(name)?.with_context(|| {
+            format!(
+                "Service {name} is missing; enable VirtualMachinePlatform with deploy.ps1 first"
+            )
+        })?;
+        if status == SERVICE_RUNNING {
+            return Ok(());
+        }
+        if status == SERVICE_STOPPED {
+            let manager = unsafe { OpenSCManagerW(null_mut(), null_mut(), SC_MANAGER_CONNECT) };
+            if manager.is_null() {
+                return Err(std::io::Error::last_os_error()).context("OpenSCManagerW");
+            }
+            let manager = ServiceHandle(manager);
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            let service = unsafe {
+                OpenServiceW(
+                    manager.0,
+                    wide.as_ptr(),
+                    SERVICE_START | SERVICE_QUERY_STATUS,
+                )
+            };
+            if service.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Open service {name} for start"));
+            }
+            let service = ServiceHandle(service);
+            if unsafe { StartServiceW(service.0, 0, std::ptr::null()) } == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(1056) {
+                    return Err(error).with_context(|| format!("Start service {name}"));
+                }
+            }
+        } else if status != SERVICE_START_PENDING {
+            bail!("Service {name} is in state {status}; resolve it before retrying");
+        }
+        for _ in 0..60 {
+            if service_status(name)? == Some(SERVICE_RUNNING) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        bail!("Service {name} did not reach Running")
+    }
+
+    /// Native run only starts existing services; no changes to boot policy,
+    /// service startup configuration or Windows optional features.
+    pub fn prepare_runtime(network: bool) -> Result<()> {
+        check_platform().context("Prepare Windows once with deploy.ps1 or enable-host.ps1 if VMP/hypervisor is not active")?;
+        if network {
+            ensure_service("hns")?;
+        }
+        ensure_service("vmcompute")
     }
     pub fn preflight(memory: u32) -> Result<()> {
         preflight_system()?;

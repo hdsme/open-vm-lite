@@ -101,3 +101,12 @@ Removed src/host.ps1, host_bridge.rs and the obsolete PowerShell host regression
 New init selects a nonoverlapping RFC1918 /24 from host routes, addresses, HCN networks and readable Internet-mode NAT prefixes, persists it in state, and derives gateway/guest addresses throughout HCN, seed ISO, SSH, Remote Explorer, SMB/firewall and account.txt. Old state defaults to the original /24. Start rechecks conflicts; no foreign network changes or automatic existing-guest readdressing. Default Internet mode selects WinNAT or tries experimental HNS NAT only on the known NetNat provider-load error; --win-nat forces the standalone backend. There is no silent offline fallback or promise of simultaneous NATs.
 
 Persistent HCS VM memory now uses schema 2.1 AllowOvercommit=true and EnableDeferredCommit=true with SizeInMB as the configured cap. Preflight checks a bounded physical boot budget and full available commit headroom. This is pagefile-backed demand commit, not guaranteed balloon-based reclaim or live resizing. The physical hcs-probe baseline remains intact and hcs-diagnose adds a deferred-memory profile. Native Windows runtime retesting and host memory measurements are pending. Existing VHDX files and credentials are retained.
+
+
+### LTSC native networking and CLI usability
+
+- HNS NAT preflight uses HCN v2 inventory instead of calling the undocumented legacy DLL in the main process; optional HNS metadata runs as a read-only subprocess with a 20-second timeout and explicit native crash diagnostics. HCN outputs are decoded only after successful HRESULT and management-port network identities are checked where available.
+- Native run initializes/reuses/starts a sandbox and opens Bash or executes a Linux command after --, starting existing host services without changing boot configuration. It recognizes existing portable state, refuses ambiguous state homes and retains configured memory/network settings.
+- Automatic SSH aliases preserve foreign/unmanaged entries; explicit aliases remain strict. Deployment warns rather than failing on optional VS Code registration.
+- network-doctor lists HCN and WinNAT without modification; NAT cleanup validates the persisted identity and conflicting HCN prefixes. WinNAT's one-prefix limitation remains; shared NAT is not implemented.
+- Existing demand-committed RAM configuration, disk image and credentials remain unchanged. LTSC runtime confirmation is still required.

@@ -163,6 +163,67 @@ fn exact_host_alias(config: &str, alias: &str) -> bool {
     })
 }
 
+/// Prefer an already-owned registration. Automatic aliases never take over
+/// another sandbox's block or an exact unmanaged Host entry.
+fn choose_alias(
+    config: &str,
+    owner: &str,
+    requested: Option<&str>,
+    remove: bool,
+) -> Result<String> {
+    validate_owner(owner)?;
+    if let Some(alias) = requested {
+        validate_alias(alias)?;
+        return Ok(alias.to_owned());
+    }
+    let entries = blocks(config)?;
+    let mut owned: Vec<_> = entries
+        .iter()
+        .filter(|b| b.owner == owner)
+        .map(|b| b.alias)
+        .collect();
+    owned.sort_unstable();
+    if remove && owned.len() > 1 {
+        bail!("Multiple SSH aliases belong to this sandbox; specify --alias to unregister");
+    }
+    if let Some(alias) = owned
+        .iter()
+        .find(|alias| alias.eq_ignore_ascii_case("open-vm-lite"))
+        .or_else(|| owned.first())
+    {
+        return Ok((*alias).to_owned());
+    }
+    let id = owner.strip_prefix("OpenVMLite-").context("Invalid owner")?;
+    let mut candidates = vec![
+        "open-vm-lite".to_owned(),
+        format!("open-vm-lite-{}", &id[..8]),
+        format!("open-vm-lite-{id}"),
+    ];
+    candidates.extend((2..=99).map(|i| format!("open-vm-lite-{id}-{i}")));
+    for alias in candidates {
+        if !entries.iter().any(|b| b.alias.eq_ignore_ascii_case(&alias))
+            && !exact_host_alias(config, &alias)
+        {
+            return Ok(alias);
+        }
+    }
+    bail!("No available automatic SSH alias; specify --alias")
+}
+
+pub fn resolve_alias(
+    path: &Path,
+    owner: &str,
+    requested: Option<&str>,
+    remove: bool,
+) -> Result<String> {
+    choose_alias(
+        &read_config(path)?.unwrap_or_default(),
+        owner,
+        requested,
+        remove,
+    )
+}
+
 fn managed_block(home: &Path, alias: &str, owner: &str, eol: &str, guest: &str) -> Result<String> {
     validate_owner(owner)?;
     // Reset the host scope before the original config. Original leading
@@ -441,6 +502,50 @@ mod tests {
             PathBuf::from("/tmp/VM Files/sandbox")
         }
     }
+    #[test]
+    fn automatic_alias_preserves_foreign_config_and_reuses_owner() {
+        let original = edit_config(
+            "Host personal\n User me\n",
+            &home(),
+            "open-vm-lite",
+            OWNER,
+            false,
+            "192.168.230.2",
+        )
+        .unwrap();
+        let alias = choose_alias(&original, OTHER, None, false).unwrap();
+        assert_ne!(alias, "open-vm-lite");
+        let updated =
+            edit_config(&original, &home(), &alias, OTHER, false, "172.29.100.2").unwrap();
+        assert_eq!(choose_alias(&updated, OTHER, None, false).unwrap(), alias);
+        assert_eq!(choose_alias(&updated, OTHER, None, true).unwrap(), alias);
+        assert_eq!(
+            choose_alias(&updated, OWNER, None, false).unwrap(),
+            "open-vm-lite"
+        );
+        assert_eq!(
+            edit_config(&updated, &home(), &alias, OTHER, true, "172.29.100.2").unwrap(),
+            original
+        );
+        assert_ne!(
+            choose_alias("Host open-vm-lite\n User someone\n", OWNER, None, false).unwrap(),
+            "open-vm-lite"
+        );
+        assert_eq!(
+            choose_alias(&original, OTHER, Some("manual-alias"), false).unwrap(),
+            "manual-alias"
+        );
+        assert!(edit_config(
+            &original,
+            &home(),
+            "open-vm-lite",
+            OTHER,
+            false,
+            "172.29.100.2"
+        )
+        .is_err());
+    }
+
     #[test]
     fn dynamic_host_and_key_alias() {
         let config =

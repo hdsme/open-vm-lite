@@ -29,12 +29,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     Doctor,
+    #[cfg(windows)]
+    #[command(hide = true)]
+    InternalHnsQuery,
     /// Check native ComputeCore.dll exports without creating a VM.
     HcsCheck,
     /// Create-only compatibility tests using a disposable disk copy and a dummy seed.
     HcsDiagnose,
     /// Inspect only the HCN network and endpoint recorded in this sandbox.
     NetworkInfo,
+    /// Read-only inventory of host HCN networks and standalone WinNAT instances.
+    NetworkDoctor,
     /// Enable persistent outbound Internet for an existing networked sandbox.
     Internet {
         /// Experimental HNS-managed NAT; migrate an offline stopped VM.
@@ -121,6 +126,31 @@ enum Action {
         interactive: bool,
     },
     Stats,
+    /// Initialize if missing, start if stopped, then open Bash or run a command.
+    /// Requires a prepared Windows host (VMP, active hypervisor, OpenSSH).
+    Run {
+        /// Image used only for a fresh sandbox; defaults beside the executable.
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Maximum RAM in MiB for a fresh VM; existing VM settings are retained.
+        #[arg(long,value_parser=clap::value_parser!(u32).range(256..=2048))]
+        memory: Option<u32>,
+        /// Private host/guest network without outbound NAT.
+        #[arg(long,conflicts_with_all=["hns_nat","win_nat","console_only"])]
+        offline: bool,
+        /// Explicitly use experimental HNS-managed NAT.
+        #[arg(long,conflicts_with_all=["win_nat","console_only"])]
+        hns_nat: bool,
+        /// Require standalone WinNAT, without fallback.
+        #[arg(long, conflicts_with = "console_only")]
+        win_nat: bool,
+        /// Serial-only VM; no SSH or command execution.
+        #[arg(long)]
+        console_only: bool,
+        /// Optional Linux command and arguments, after --.
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     Shell {
         /// Connect with pinned SSH keys even if cloud-init/package provisioning failed.
         #[arg(long)]
@@ -132,8 +162,9 @@ enum Action {
     },
     /// Register this sandbox with VS Code Remote Explorer (standard Remote - SSH).
     Code {
-        #[arg(long, default_value = "open-vm-lite")]
-        alias: String,
+        /// Automatically reuse or choose a collision-free alias if omitted.
+        #[arg(long)]
+        alias: Option<String>,
         /// Open /workspace in a new VS Code window after registration.
         #[arg(long, conflicts_with_all=["unregister","status"])]
         open: bool,
@@ -687,7 +718,7 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
 }
 fn code(
     home: &Path,
-    alias: &str,
+    requested_alias: Option<&str>,
     open: bool,
     unregister: bool,
     status: bool,
@@ -702,7 +733,8 @@ fn code(
         Some(p) => p,
         None => vscode::default_config()?,
     };
-    vscode::validate_alias(alias)?;
+    let selected_alias = vscode::resolve_alias(&config, &s.name, requested_alias, unregister)?;
+    let alias = selected_alias.as_str();
     if status {
         println!(
             "{}",
@@ -770,16 +802,190 @@ fn code(
     }
     Ok(())
 }
+fn shell(home: &Path, recovery: bool) -> Result<()> {
+    let s = state(home)?;
+    if s.console_only {
+        runtime::start(home, &s, 0, false, true)?;
+        runtime::interactive(&s)?;
+        return Ok(());
+    }
+    if recovery {
+        // Recovery is intentionally limited to the already-running VM.
+        if runtime::status(&s)?["State"] != "Running" {
+            bail!("VM is not running; start --no-wait first");
+        }
+    } else {
+        ready(home)?;
+    }
+    let status = ssh(home)
+        .arg("-tt")
+        .arg(format!("developer@{}", s.network.guest_ip()))
+        .arg(if recovery {
+            "cd /workspace 2>/dev/null || cd ~; exec bash -l"
+        } else {
+            "cd /workspace && exec bash -l"
+        })
+        .status()
+        .context("launch interactive SSH")?;
+    if !status.success() && status.code() != Some(130) {
+        bail!("Interactive SSH failed: {status}");
+    }
+    Ok(())
+}
+
+fn default_image(image: Option<PathBuf>) -> Result<PathBuf> {
+    match image {
+        Some(path) => Ok(path),
+        None => Ok(std::env::current_exe()?
+            .parent()
+            .context("Missing executable directory")?
+            .join("debian12.vhdx")),
+    }
+}
+
+fn default_home(local: PathBuf, portable: PathBuf) -> Result<PathBuf> {
+    // Reuse the deployment script's portable state when present; never
+    // accidentally initialize a second NAT just because --home was omitted.
+    let local_exists = local.join("state.json").exists();
+    let portable_exists = portable.join("state.json").exists();
+    if local_exists && portable_exists && fs::canonicalize(&local)? != fs::canonicalize(&portable)?
+    {
+        bail!("Both portable and LocalAppData sandboxes exist. Select --home explicitly; no VM changed.");
+    }
+    Ok(if portable_exists { portable } else { local })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_existing_options(
+    s: &State,
+    memory: Option<u32>,
+    image_supplied: bool,
+    offline: bool,
+    hns_nat: bool,
+    win_nat: bool,
+    console_only: bool,
+    has_command: bool,
+) -> Result<()> {
+    if memory.is_some_and(|m| m != s.memory) || image_supplied {
+        bail!("Existing sandbox retains its RAM limit and disk. Omit --memory/--image or select a different --home.");
+    }
+    if (console_only && !s.console_only)
+        || (offline && (s.console_only || s.network.internet))
+        || (hns_nat && (s.console_only || !s.network.hns_nat))
+        || (win_nat && (s.console_only || !s.network.internet || s.network.hns_nat))
+    {
+        bail!(
+            "Existing sandbox retains its network mode. Use internet or select a different --home."
+        );
+    }
+    if s.console_only && has_command {
+        bail!("Console-only VM cannot execute SSH commands; run without a command");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_vm(
+    home: &Path,
+    image: Option<PathBuf>,
+    memory: Option<u32>,
+    offline: bool,
+    hns_nat: bool,
+    win_nat: bool,
+    console_only: bool,
+    args: Vec<String>,
+) -> Result<()> {
+    if console_only && !args.is_empty() {
+        bail!("Console-only mode cannot execute SSH commands");
+    }
+    if !cfg!(windows) {
+        bail!("run requires Windows");
+    }
+    if home.join("state.json").exists() {
+        let s = state(home)?;
+        run_existing_options(
+            &s,
+            memory,
+            image.is_some(),
+            offline,
+            hns_nat,
+            win_nat,
+            console_only,
+            !args.is_empty(),
+        )?;
+        host::prepare_runtime(!s.console_only)?;
+    } else {
+        host::prepare_runtime(!console_only)?;
+        init(
+            home,
+            &default_image(image)?,
+            memory.unwrap_or(512),
+            internet_default(offline, console_only),
+            hns_nat,
+            console_only,
+            win_nat,
+        )?;
+    }
+    eprintln!("VM home: {}", home.display());
+    if args.is_empty() {
+        return shell(home, false);
+    }
+    ready(home)?;
+    let guest = state(home)?.network.guest_ip();
+    let command = format!(
+        "cd /workspace && exec {}",
+        args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+    );
+    let status = ssh(home)
+        .arg(format!("developer@{guest}"))
+        .arg(command)
+        .status()
+        .context("Execute Linux command")?;
+    // Propagate the guest's exit status, like a normal command runner.
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let home = cli
-        .home
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("OpenVMLite-HCS"))
-        })
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("OpenVMLite-HCS"))
         .unwrap_or_else(|| PathBuf::from(".open-vm-lite-hcs"));
+    let home = match cli.home {
+        Some(home) => home,
+        None if matches!(
+            cli.command,
+            Action::Doctor
+                | Action::HcsCheck
+                | Action::HcsSchema { .. }
+                | Action::HcsProbe { .. }
+                | Action::NetworkDoctor
+        ) =>
+        {
+            local
+        }
+        None => {
+            #[cfg(windows)]
+            if matches!(cli.command, Action::InternalHnsQuery) {
+                return host::legacy_worker();
+            }
+            let portable = std::env::current_exe()?
+                .parent()
+                .context("Missing executable directory")?
+                .join("OpenVMLite");
+            default_home(local, portable)?
+        }
+    };
     match cli.command {
+        #[cfg(windows)]
+        Action::InternalHnsQuery => host::legacy_worker()?,
         Action::Doctor => println!("{}", host::doctor()?),
+        Action::NetworkDoctor => println!(
+            "{}",
+            serde_json::to_string_pretty(&host::network_diagnostics()?)?
+        ),
         Action::HcsSchema { console_only } => println!(
             "{}",
             serde_json::to_string_pretty(&hcs::schema_example(console_only)?)?
@@ -813,13 +1019,7 @@ fn main() -> Result<()> {
             console_only,
         } => {
             let internet = internet_default(offline, console_only);
-            let image = match image {
-                Some(path) => path,
-                None => std::env::current_exe()?
-                    .parent()
-                    .context("missing executable directory")?
-                    .join("debian12.vhdx"),
-            };
+            let image = default_image(image)?;
             init(
                 &home,
                 &image,
@@ -886,35 +1086,25 @@ fn main() -> Result<()> {
                 runtime::console(&s, seconds)?;
             }
         }
-        Action::Shell { recovery } => {
-            let s = state(&home)?;
-            if s.console_only {
-                runtime::start(&home, &s, 0, false, true)?;
-                runtime::interactive(&s)?;
-                return Ok(());
-            }
-            if recovery {
-                // Recovery is intentionally limited to the already-running VM.
-                if runtime::status(&s)?["State"] != "Running" {
-                    bail!("VM is not running; start --no-wait first");
-                }
-            } else {
-                ready(&home)?;
-            }
-            let status = ssh(&home)
-                .arg("-tt")
-                .arg(format!("developer@{}", s.network.guest_ip()))
-                .arg(if recovery {
-                    "cd /workspace 2>/dev/null || cd ~; exec bash -l"
-                } else {
-                    "cd /workspace && exec bash -l"
-                })
-                .status()
-                .context("launch interactive SSH")?;
-            if !status.success() && status.code() != Some(130) {
-                bail!("Interactive SSH failed: {status}");
-            }
-        }
+        Action::Run {
+            image,
+            memory,
+            offline,
+            hns_nat,
+            win_nat,
+            console_only,
+            args,
+        } => run_vm(
+            &home,
+            image,
+            memory,
+            offline,
+            hns_nat,
+            win_nat,
+            console_only,
+            args,
+        )?,
+        Action::Shell { recovery } => shell(&home, recovery)?,
         Action::Exec { args } => {
             ready(&home)?;
             remote(
@@ -931,7 +1121,7 @@ fn main() -> Result<()> {
             unregister,
             status,
             config,
-        } => code(&home, &alias, open, unregister, status, config)?,
+        } => code(&home, alias.as_deref(), open, unregister, status, config)?,
         Action::Forward { host: port, guest } => {
             ready(&home)?;
             checked(ssh(&home).args([
@@ -985,6 +1175,59 @@ mod tests {
             hns_nat: false,
             subnet: hcs::network::legacy_subnet(),
         }
+    }
+
+    #[test]
+    fn default_home_reuses_portable_vm_and_refuses_ambiguity() {
+        let dir = std::env::temp_dir().join(format!(
+            "ovml-home-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let portable = dir.join("portable");
+        let local = dir.join("local");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        assert_eq!(
+            default_home(local.clone(), portable.clone()).unwrap(),
+            local
+        );
+        fs::write(portable.join("state.json"), "{}").unwrap();
+        assert_eq!(
+            default_home(local.clone(), portable.clone()).unwrap(),
+            portable
+        );
+        fs::write(local.join("state.json"), "{}").unwrap();
+        assert!(default_home(local, portable).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_run_cli_and_legacy_state_options() {
+        let cli =
+            Cli::try_parse_from(["open-vm-lite", "run", "--memory", "1024", "--", "ls", "-la"])
+                .unwrap();
+        assert!(matches!(cli.command,Action::Run{memory:Some(1024),args,..} if args==["ls","-la"]));
+        assert!(Cli::try_parse_from(["open-vm-lite", "run", "--offline", "--hns-nat"]).is_err());
+        assert!(Cli::try_parse_from(["open-vm-lite", "run", "--memory", "99"]).is_err());
+        let s = State {
+            name: "OpenVMLite-11111111-1111-4111-8111-111111111111".into(),
+            memory: 512,
+            network: test_network(true),
+            console_only: false,
+            mounts: vec![],
+        };
+        assert!(run_existing_options(&s, None, false, false, false, false, false, true).is_ok());
+        assert!(
+            run_existing_options(&s, Some(1024), false, false, false, false, false, false).is_err()
+        );
+        assert!(run_existing_options(&s, None, true, false, false, false, false, false).is_err());
+        assert!(run_existing_options(&s, None, false, true, false, false, false, false).is_err());
+        let cli = Cli::try_parse_from(["open-vm-lite", "code"]).unwrap();
+        assert!(matches!(cli.command, Action::Code { alias: None, .. }));
     }
 
     #[test]
