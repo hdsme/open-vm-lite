@@ -138,9 +138,10 @@ pub fn load(path: &Path) -> Result<ComposeConfig> {
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let dotenv_path = base_dir.join(".env");
     let dotenv = if dotenv_path.is_file() {
-        parse_dotenv(&fs::read_to_string(&dotenv_path).with_context(|| {
-            format!("failed to read env file: {}", dotenv_path.display())
-        })?)
+        parse_dotenv(
+            &fs::read_to_string(&dotenv_path)
+                .with_context(|| format!("failed to read env file: {}", dotenv_path.display()))?,
+        )
     } else {
         BTreeMap::new()
     };
@@ -326,8 +327,8 @@ where
         }
 
         if let Some(item) = content.strip_prefix("- ") {
-            let val = interpolate(&unquote(item), &lookup)
-                .with_context(|| format!("line {line_no}"))?;
+            let val =
+                interpolate(&unquote(item), &lookup).with_context(|| format!("line {line_no}"))?;
             let path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
             match path.as_slice() {
                 ["sandbox", "volumes"] => cfg.sandbox.volumes.push(val),
@@ -352,8 +353,8 @@ where
             continue;
         }
 
-        let val = interpolate(&unquote(raw_val), &lookup)
-            .with_context(|| format!("line {line_no}"))?;
+        let val =
+            interpolate(&unquote(raw_val), &lookup).with_context(|| format!("line {line_no}"))?;
         let mut path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
         path.push(key);
 
@@ -430,7 +431,10 @@ where
 
 pub fn validate(cfg: &ComposeConfig) -> Result<()> {
     if cfg.version != "1" {
-        bail!("unsupported composer.yml version '{}' (expected '1')", cfg.version);
+        bail!(
+            "unsupported composer.yml version '{}' (expected '1')",
+            cfg.version
+        );
     }
     if !(256..=2048).contains(&cfg.sandbox.memory) {
         bail!("sandbox.memory must be between 256 and 2048 MiB");
@@ -441,8 +445,7 @@ pub fn validate(cfg: &ComposeConfig) -> Result<()> {
     if cfg.sandbox.network.mode == NetworkMode::ConsoleOnly && !cfg.sandbox.boot.serial {
         bail!("console_only network mode requires boot.serial: true");
     }
-    if cfg.sandbox.network.mode != NetworkMode::Internet
-        && cfg.sandbox.network.nat != NatMode::Auto
+    if cfg.sandbox.network.mode != NetworkMode::Internet && cfg.sandbox.network.nat != NatMode::Auto
     {
         bail!("network.nat can only be set when network.mode is internet");
     }
@@ -482,7 +485,10 @@ mod tests {
         assert_eq!(cfg.version, "1");
         assert_eq!(cfg.name.as_deref(), Some("mgm-dev"));
         assert_eq!(cfg.sandbox.memory, 1024);
-        assert_eq!(cfg.sandbox.working_dir.as_deref(), Some("/workspace/mgm-game"));
+        assert_eq!(
+            cfg.sandbox.working_dir.as_deref(),
+            Some("/workspace/mgm-game")
+        );
         assert_eq!(cfg.sandbox.network.mode, NetworkMode::Internet);
         assert_eq!(cfg.sandbox.network.nat, NatMode::Auto);
         assert_eq!(cfg.sandbox.smb.account.as_deref(), Some("sandbox-smb"));
@@ -535,8 +541,7 @@ sandbox:
         let cfg = parse_yaml(bad_mem, |_| None).unwrap();
         assert!(validate(&cfg).is_err());
 
-        let missing_smb =
-            "version: \"1\"\nsandbox:\n  volumes:\n    - /mnt/c/app:/workspace/app\n";
+        let missing_smb = "version: \"1\"\nsandbox:\n  volumes:\n    - /mnt/c/app:/workspace/app\n";
         let cfg = parse_yaml(missing_smb, |_| None).unwrap();
         assert!(validate(&cfg).is_err());
     }

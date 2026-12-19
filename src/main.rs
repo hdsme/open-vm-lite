@@ -780,11 +780,7 @@ fn apply_guest_environment(
 fn run_lifecycle_hooks(home: &Path, working_dir: Option<&str>, hooks: &[String]) -> Result<()> {
     let dir = working_dir.unwrap_or("/workspace");
     for hook in hooks {
-        let cmd = format!(
-            "cd {} 2>/dev/null || cd /workspace; {}",
-            quote(dir),
-            hook
-        );
+        let cmd = format!("cd {} 2>/dev/null || cd /workspace; {}", quote(dir), hook);
         remote(home, &cmd)?;
     }
     Ok(())
@@ -800,7 +796,13 @@ fn remount_saved(home: &Path) -> Result<()> {
         if current.mounts.iter().any(|m| m.target == saved.target) {
             continue;
         }
-        mount(home, saved.source, saved.target, saved.account, saved.readonly)?;
+        mount(
+            home,
+            saved.source,
+            saved.target,
+            saved.account,
+            saved.readonly,
+        )?;
     }
     Ok(())
 }
@@ -847,7 +849,9 @@ fn compose_up(home: &Path, file: &Path, no_forward: bool, no_vscode: bool) -> Re
         wait_ready(home)?;
     }
     if s.console_only {
-        println!("Console-only sandbox is up. Use open-vm-lite shell for interactive serial login.");
+        println!(
+            "Console-only sandbox is up. Use open-vm-lite shell for interactive serial login."
+        );
         return Ok(());
     }
 
@@ -919,7 +923,10 @@ fn compose_up(home: &Path, file: &Path, no_forward: bool, no_vscode: bool) -> Re
     );
 
     if !ports.is_empty() && !no_forward {
-        println!("Forwarding {} port(s) over SSH (Ctrl+C to stop forwarding)...", ports.len());
+        println!(
+            "Forwarding {} port(s) over SSH (Ctrl+C to stop forwarding)...",
+            ports.len()
+        );
         forward_ports(home, &ports)?;
     }
     Ok(())
@@ -1480,7 +1487,13 @@ fn main() -> Result<()> {
                 bail!("provide <source> <target> or at least one -v <host_path>:<guest_path>[:ro|:rw]");
             }
             for spec in specs {
-                mount(&home, spec.source, spec.target, account.clone(), spec.readonly)?;
+                mount(
+                    &home,
+                    spec.source,
+                    spec.target,
+                    account.clone(),
+                    spec.readonly,
+                )?;
             }
         }
         Action::Unmount { target } => {
@@ -1816,8 +1829,11 @@ mod tests {
     #[test]
     fn volume_spec_parsing() {
         assert_eq!(
-            parse_volume_spec("/mnt/c/Workspace/SourceCode/mgm-game:/workspace/mgm-game", false)
-                .unwrap(),
+            parse_volume_spec(
+                "/mnt/c/Workspace/SourceCode/mgm-game:/workspace/mgm-game",
+                false
+            )
+            .unwrap(),
             VolumeSpec {
                 source: PathBuf::from(r"C:\Workspace\SourceCode\mgm-game"),
                 target: "/workspace/mgm-game".to_string(),
@@ -1833,8 +1849,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_volume_spec(r"C:\Workspace\SourceCode\mgm-game:/workspace/mgm-game:rw", true)
-                .unwrap(),
+            parse_volume_spec(
+                r"C:\Workspace\SourceCode\mgm-game:/workspace/mgm-game:rw",
+                true
+            )
+            .unwrap(),
             VolumeSpec {
                 source: PathBuf::from(r"C:\Workspace\SourceCode\mgm-game"),
                 target: "/workspace/mgm-game".to_string(),
