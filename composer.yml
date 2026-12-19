@@ -1,0 +1,66 @@
+# Open VM Lite — Sandbox Compose Configuration
+# Lấy cảm hứng từ Docker Compose, thiết kế riêng cho vòng đời VM HCS/HCN của open-vm-lite.
+
+version: "1"
+
+# Tên định danh sandbox (dùng làm thư mục state mặc định và tên hiển thị)
+name: mgm-dev
+
+sandbox:
+  # Đường dẫn VHDX nền (mặc định: debian12.vhdx cạnh file thực thi)
+  image: ./debian12.vhdx
+
+  # Giới hạn RAM tối đa cho guest (MiB, demand-committed: 256–2048)
+  memory: 1024
+
+  # Thư mục làm việc mặc định khi mở shell / VS Code
+  working_dir: /workspace/mgm-game
+
+  # Cấu hình mạng HCS/HCN
+  network:
+    # internet | offline | console_only
+    mode: internet
+    # auto | winnat | hns_nat
+    nat: auto
+
+  # Tùy chọn khởi động VM
+  boot:
+    serial: true
+    boot_timeout: 0
+    wait_ready: true
+
+  # Tài khoản Windows chuyên biệt (restricted) dùng để chia sẻ SMB cho các bind mount
+  # Mật khẩu KHÔNG lưu trong file này (nhập trực tiếp khi guest mount CIFS)
+  smb:
+    account: sandbox-smb
+
+  # Bind mounts theo cú pháp Docker Compose: <host_path>:<guest_path>[:ro|:rw]
+  # Hỗ trợ cả đường dẫn kiểu WSL (/mnt/c/...) lẫn đường dẫn Windows (C:\...)
+  volumes:
+    - /mnt/c/Workspace/SourceCode/mgm-game:/workspace/mgm-game
+    # - /mnt/d/shared-assets:/workspace/assets:ro
+
+  # Chuyển tiếp cổng qua SSH (-L 127.0.0.1:<host>:127.0.0.1:<guest>)
+  ports:
+    - "3000:3000"
+    - "8080:8080"
+
+  # Biến môi trường export vào /etc/profile.d/open-vm-lite.sh trong guest
+  environment:
+    NODE_ENV: development
+    TZ: Asia/Ho_Chi_Minh
+
+  # Tích hợp VS Code Remote - SSH
+  vscode:
+    enabled: true
+    alias: mgm-dev
+    open_on_up: false
+
+  # Hook chạy trong guest qua SSH (tùy chọn)
+  lifecycle:
+    # Chạy 1 lần sau khi khởi tạo sandbox
+    post_create:
+      - "git config --global --add safe.directory /workspace/mgm-game"
+    # Chạy mỗi lần `up` sau khi mount xong
+    post_start:
+      - "ls -la /workspace/mgm-game"

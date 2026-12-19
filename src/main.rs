@@ -1,3 +1,4 @@
+mod compose;
 mod hcs;
 mod host;
 mod runtime;
@@ -147,23 +148,48 @@ enum Action {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Forward one or more local ports to the guest over SSH (-L).
     Forward {
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
-        host: u16,
+        host: Option<u16>,
         #[arg(value_parser = clap::value_parser!(u16).range(1..))]
-        guest: u16,
+        guest: Option<u16>,
+        /// Port mapping(s): <host_port>:<guest_port> or <port>
+        #[arg(short = 'p', long = "port")]
+        port: Vec<String>,
     },
     /// Export an existing host directory using a dedicated, restricted Windows account.
     Mount {
-        source: PathBuf,
-        target: String,
+        source: Option<PathBuf>,
+        target: Option<String>,
+        /// Docker Compose style bind mount: <host_path>:<guest_path>[:ro|:rw]
+        #[arg(short = 'v', long = "volume")]
+        volume: Vec<String>,
         #[arg(long)]
         account: String,
         #[arg(long)]
         readonly: bool,
     },
+    /// Re-mount all previously saved host directory mounts after a VM restart.
+    Remount,
     Unmount {
         target: String,
+    },
+    /// Validate and print the resolved composer.yml configuration as JSON.
+    Config {
+        #[arg(short = 'f', long = "file", default_value = "composer.yml")]
+        file: PathBuf,
+    },
+    /// Initialize (if needed), start, mount volumes, apply env/hooks, and forward ports from composer.yml.
+    Up {
+        #[arg(short = 'f', long = "file", default_value = "composer.yml")]
+        file: PathBuf,
+        /// Skip blocking SSH port forwarding even if ports are declared.
+        #[arg(long)]
+        no_forward: bool,
+        /// Skip VS Code Remote - SSH registration even if enabled in composer.yml.
+        #[arg(long)]
+        no_vscode: bool,
     },
 }
 #[derive(Serialize, Deserialize)]
@@ -174,11 +200,21 @@ struct State {
     #[serde(default)]
     console_only: bool,
     mounts: Vec<Mount>,
+    #[serde(default)]
+    saved_mounts: Vec<SavedMount>,
 }
 #[derive(Serialize, Deserialize)]
 struct Mount {
     target: String,
     share: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedMount {
+    source: PathBuf,
+    target: String,
+    account: String,
+    #[serde(default)]
+    readonly: bool,
 }
 use hcs::network::Network;
 #[cfg(test)]
@@ -411,6 +447,7 @@ fn init(
         network,
         console_only,
         mounts: vec![],
+        saved_mounts: vec![],
     };
     if !console_only {
         runtime::net_host("network_preflight", &s)?;
@@ -594,7 +631,253 @@ fn with_guest_installer(config: &str, installer: &str) -> Result<String> {
         .collect::<String>();
     Ok(format!("{before}\n  - path: /usr/local/share/codesandbox/firstboot.sh\n    owner: root:root\n    permissions: '0755'\n    content: |\n{content}runcmd:\n{after}"))
 }
-fn validate_target(target: &str) -> Result<()> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct VolumeSpec {
+    pub(crate) source: PathBuf,
+    pub(crate) target: String,
+    pub(crate) readonly: bool,
+}
+fn host_path_from_spec(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 6
+        && raw.starts_with("/mnt/")
+        && bytes[5].is_ascii_alphabetic()
+        && (bytes.len() == 6 || bytes[6] == b'/')
+    {
+        let drive = (bytes[5] as char).to_ascii_uppercase();
+        let rest = if bytes.len() > 6 { &raw[7..] } else { "" };
+        let win_rest = rest.replace('/', "\\");
+        return PathBuf::from(format!("{drive}:\\{win_rest}"));
+    }
+    PathBuf::from(raw)
+}
+pub(crate) fn parse_volume_spec(spec: &str, default_ro: bool) -> Result<VolumeSpec> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("volume spec must not be empty");
+    }
+    let (body, readonly) = if let Some(prefix) = trimmed.strip_suffix(":ro") {
+        (prefix, true)
+    } else if let Some(prefix) = trimmed.strip_suffix(":rw") {
+        (prefix, false)
+    } else {
+        (trimmed, default_ro)
+    };
+    let (raw_source, raw_target) = body
+        .rsplit_once(':')
+        .context("volume spec must be <host_path>:<guest_path>[:ro|:rw]")?;
+    if raw_source.is_empty() || raw_target.is_empty() {
+        bail!("volume spec must include both host path and guest target");
+    }
+    let target = raw_target.to_string();
+    validate_target(&target)?;
+    Ok(VolumeSpec {
+        source: host_path_from_spec(raw_source),
+        target,
+        readonly,
+    })
+}
+pub(crate) fn parse_port_mapping(spec: &str) -> Result<(u16, u16)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("port mapping must not be empty");
+    }
+    let (h, g) = match trimmed.split_once(':') {
+        Some((h, g)) => (h.trim(), g.trim()),
+        None => (trimmed, trimmed),
+    };
+    let host: u16 = h
+        .parse()
+        .with_context(|| format!("invalid host port '{h}'"))?;
+    let guest: u16 = g
+        .parse()
+        .with_context(|| format!("invalid guest port '{g}'"))?;
+    if host == 0 || guest == 0 {
+        bail!("ports must be in range 1..=65535");
+    }
+    Ok((host, guest))
+}
+fn forward_ports(home: &Path, ports: &[(u16, u16)]) -> Result<()> {
+    if ports.is_empty() {
+        bail!("specify at least one port mapping");
+    }
+    ready(home)?;
+    let mut cmd = ssh(home);
+    cmd.args(["-N", "-o", "ExitOnForwardFailure=yes"]);
+    for (host_port, guest_port) in ports {
+        cmd.args([
+            "-L",
+            &format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}"),
+        ]);
+    }
+    cmd.arg(format!("developer@{}", state(home)?.network.guest_ip()));
+    checked(&mut cmd)
+}
+fn apply_guest_environment(
+    home: &Path,
+    env_map: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if env_map.is_empty() {
+        return Ok(());
+    }
+    let mut script = String::from("# Managed by open-vm-lite composer.yml\n");
+    for (k, v) in env_map {
+        script.push_str(&format!("export {k}={}\n", quote(v)));
+    }
+    let cmd = format!(
+        "printf '%s' {} | sudo tee /etc/profile.d/open-vm-lite.sh >/dev/null && sudo chmod 0644 /etc/profile.d/open-vm-lite.sh",
+        quote(&script)
+    );
+    remote(home, &cmd)
+}
+fn run_lifecycle_hooks(home: &Path, working_dir: Option<&str>, hooks: &[String]) -> Result<()> {
+    let dir = working_dir.unwrap_or("/workspace");
+    for hook in hooks {
+        let cmd = format!(
+            "cd {} 2>/dev/null || cd /workspace; {}",
+            quote(dir),
+            hook
+        );
+        remote(home, &cmd)?;
+    }
+    Ok(())
+}
+fn remount_saved(home: &Path) -> Result<()> {
+    let s = state(home)?;
+    if s.saved_mounts.is_empty() {
+        println!("No saved mounts recorded in state.");
+        return Ok(());
+    }
+    for saved in s.saved_mounts {
+        let current = state(home)?;
+        if current.mounts.iter().any(|m| m.target == saved.target) {
+            continue;
+        }
+        mount(home, saved.source, saved.target, saved.account, saved.readonly)?;
+    }
+    Ok(())
+}
+fn compose_up(home: &Path, file: &Path, no_forward: bool, no_vscode: bool) -> Result<()> {
+    let cfg = compose::load(file)?;
+    let console_only = cfg.sandbox.network.mode == compose::NetworkMode::ConsoleOnly;
+    let offline = cfg.sandbox.network.mode == compose::NetworkMode::Offline;
+    let internet = internet_default(offline, console_only);
+    let hns_nat = cfg.sandbox.network.nat == compose::NatMode::HnsNat;
+    let win_nat = cfg.sandbox.network.nat == compose::NatMode::Winnat;
+
+    let mut freshly_created = false;
+    if !home.join("state.json").exists() {
+        let image = match cfg.sandbox.image.clone() {
+            Some(path) => path,
+            None => std::env::current_exe()?
+                .parent()
+                .context("missing executable directory")?
+                .join("debian12.vhdx"),
+        };
+        init(
+            home,
+            &image,
+            cfg.sandbox.memory,
+            internet,
+            hns_nat,
+            console_only,
+            win_nat,
+        )?;
+        freshly_created = true;
+    }
+
+    let s = state(home)?;
+    if runtime::status(&s)?["State"] != "Running" {
+        runtime::start(
+            home,
+            &s,
+            cfg.sandbox.boot.boot_timeout,
+            false,
+            cfg.sandbox.boot.serial,
+        )?;
+    }
+    if cfg.sandbox.boot.wait_ready && !s.console_only {
+        wait_ready(home)?;
+    }
+    if s.console_only {
+        println!("Console-only sandbox is up. Use open-vm-lite shell for interactive serial login.");
+        return Ok(());
+    }
+
+    if !cfg.sandbox.volumes.is_empty() {
+        let account = cfg
+            .sandbox
+            .smb
+            .account
+            .as_deref()
+            .context("sandbox.smb.account is required for volumes")?;
+        for vol in &cfg.sandbox.volumes {
+            let spec = parse_volume_spec(vol, false)?;
+            let current = state(home)?;
+            if !current.mounts.iter().any(|m| m.target == spec.target) {
+                mount(
+                    home,
+                    spec.source,
+                    spec.target,
+                    account.to_string(),
+                    spec.readonly,
+                )?;
+            }
+        }
+    }
+
+    apply_guest_environment(home, &cfg.sandbox.environment)?;
+
+    let post_create_marker = home.join(".post_create_done");
+    if (freshly_created || !post_create_marker.exists())
+        && !cfg.sandbox.lifecycle.post_create.is_empty()
+    {
+        run_lifecycle_hooks(
+            home,
+            cfg.sandbox.working_dir.as_deref(),
+            &cfg.sandbox.lifecycle.post_create,
+        )?;
+        fs::write(&post_create_marker, b"ok\n")?;
+    }
+
+    if !cfg.sandbox.lifecycle.post_start.is_empty() {
+        run_lifecycle_hooks(
+            home,
+            cfg.sandbox.working_dir.as_deref(),
+            &cfg.sandbox.lifecycle.post_start,
+        )?;
+    }
+
+    if cfg.sandbox.vscode.enabled && !no_vscode && cfg!(windows) {
+        code(
+            home,
+            &cfg.sandbox.vscode.alias,
+            cfg.sandbox.vscode.open_on_up,
+            false,
+            false,
+            None,
+        )?;
+    }
+
+    let ports: Vec<(u16, u16)> = cfg
+        .sandbox
+        .ports
+        .iter()
+        .map(|p| parse_port_mapping(p))
+        .collect::<Result<Vec<_>>>()?;
+
+    println!(
+        "Sandbox '{}' is up.",
+        cfg.name.as_deref().unwrap_or("open-vm-lite")
+    );
+
+    if !ports.is_empty() && !no_forward {
+        println!("Forwarding {} port(s) over SSH (Ctrl+C to stop forwarding)...", ports.len());
+        forward_ports(home, &ports)?;
+    }
+    Ok(())
+}
+pub(crate) fn validate_target(target: &str) -> Result<()> {
     // Only explicit descendants of /workspace or /mnt; never system paths.
     if !(target == "/workspace" || target.starts_with("/workspace/") || target.starts_with("/mnt/"))
         || target.split('/').skip(1).any(|s| {
@@ -682,7 +965,22 @@ fn mount(home: &Path, source: PathBuf, target: String, account: String, ro: bool
         let _ = host::unshare(&s.network, &share);
         return Err(e);
     }
-    s.mounts.push(Mount { target, share });
+    s.mounts.push(Mount {
+        target: target.clone(),
+        share,
+    });
+    if let Some(existing) = s.saved_mounts.iter_mut().find(|m| m.target == target) {
+        existing.source = source;
+        existing.account = account;
+        existing.readonly = ro;
+    } else {
+        s.saved_mounts.push(SavedMount {
+            source,
+            target,
+            account,
+            readonly: ro,
+        });
+    }
     save(home, &s)
 }
 fn code(
@@ -932,23 +1230,48 @@ fn main() -> Result<()> {
             status,
             config,
         } => code(&home, &alias, open, unregister, status, config)?,
-        Action::Forward { host: port, guest } => {
-            ready(&home)?;
-            checked(ssh(&home).args([
-                "-N",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-L",
-                &format!("127.0.0.1:{port}:127.0.0.1:{guest}"),
-                &format!("developer@{}", state(&home)?.network.guest_ip()),
-            ]))?;
+        Action::Forward { host, guest, port } => {
+            let mut pairs = Vec::new();
+            match (host, guest) {
+                (Some(h), Some(g)) => pairs.push((h, g)),
+                (None, None) => {}
+                _ => bail!("provide both <host> and <guest>, or use -p/--port <host>:<guest>"),
+            }
+            for p in &port {
+                pairs.push(parse_port_mapping(p)?);
+            }
+            if pairs.is_empty() {
+                bail!("provide <host> <guest> or at least one -p <host>:<guest>");
+            }
+            forward_ports(&home, &pairs)?;
         }
         Action::Mount {
             source,
             target,
+            volume,
             account,
             readonly,
-        } => mount(&home, source, target, account, readonly)?,
+        } => {
+            let mut specs = Vec::new();
+            match (source, target) {
+                (Some(s), Some(t)) => specs.push(VolumeSpec {
+                    source: s,
+                    target: t,
+                    readonly,
+                }),
+                (None, None) => {}
+                _ => bail!("provide both <source> and <target>, or use -v/--volume"),
+            }
+            for v in &volume {
+                specs.push(parse_volume_spec(v, readonly)?);
+            }
+            if specs.is_empty() {
+                bail!("provide <source> <target> or at least one -v <host_path>:<guest_path>[:ro|:rw]");
+            }
+            for spec in specs {
+                mount(&home, spec.source, spec.target, account.clone(), spec.readonly)?;
+            }
+        }
         Action::Unmount { target } => {
             let mut s = state(&home)?;
             let i = s
@@ -968,8 +1291,19 @@ fn main() -> Result<()> {
             }
             host::unshare(&s.network, &s.mounts[i].share)?;
             s.mounts.remove(i);
+            s.saved_mounts.retain(|m| m.target != target);
             save(&home, &s)?;
         }
+        Action::Remount => remount_saved(&home)?,
+        Action::Config { file } => {
+            let cfg = compose::load(&file)?;
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
+        }
+        Action::Up {
+            file,
+            no_forward,
+            no_vscode,
+        } => compose_up(&home, &file, no_forward, no_vscode)?,
     }
     Ok(())
 }
@@ -1207,6 +1541,50 @@ mod tests {
     }
 
     #[test]
+    fn volume_spec_parsing() {
+        assert_eq!(
+            parse_volume_spec("/mnt/c/Workspace/SourceCode/mgm-game:/workspace/mgm-game", false)
+                .unwrap(),
+            VolumeSpec {
+                source: PathBuf::from(r"C:\Workspace\SourceCode\mgm-game"),
+                target: "/workspace/mgm-game".to_string(),
+                readonly: false,
+            }
+        );
+        assert_eq!(
+            parse_volume_spec("/mnt/d/proj:/workspace/proj:ro", false).unwrap(),
+            VolumeSpec {
+                source: PathBuf::from(r"D:\proj"),
+                target: "/workspace/proj".to_string(),
+                readonly: true,
+            }
+        );
+        assert_eq!(
+            parse_volume_spec(r"C:\Workspace\SourceCode\mgm-game:/workspace/mgm-game:rw", true)
+                .unwrap(),
+            VolumeSpec {
+                source: PathBuf::from(r"C:\Workspace\SourceCode\mgm-game"),
+                target: "/workspace/mgm-game".to_string(),
+                readonly: false,
+            }
+        );
+        assert!(parse_volume_spec("/mnt/c/proj:/etc/passwd", false).is_err());
+        assert!(parse_volume_spec("/mnt/c/proj", false).is_err());
+        assert!(parse_volume_spec("", false).is_err());
+    }
+
+    #[test]
+    fn port_mapping_parsing() {
+        assert_eq!(parse_port_mapping("3000:3000").unwrap(), (3000, 3000));
+        assert_eq!(parse_port_mapping("8080:80").unwrap(), (8080, 80));
+        assert_eq!(parse_port_mapping("5173").unwrap(), (5173, 5173));
+        assert!(parse_port_mapping("0:80").is_err());
+        assert!(parse_port_mapping("80:0").is_err());
+        assert!(parse_port_mapping("abc:80").is_err());
+        assert!(parse_port_mapping("").is_err());
+    }
+
+    #[test]
     fn cli_parse() {
         assert!(Cli::try_parse_from(["open-vm-lite", "exec", "python", "--version"]).is_ok());
         assert!(Cli::try_parse_from(["open-vm-lite", "shell", "--recovery"]).is_ok());
@@ -1214,6 +1592,36 @@ mod tests {
             Cli::try_parse_from(["open-vm-lite", "code", "--alias", "debian-dev", "--open"])
                 .is_ok()
         );
+        assert!(Cli::try_parse_from([
+            "open-vm-lite",
+            "mount",
+            "-v",
+            "/mnt/c/Workspace/SourceCode/mgm-game:/workspace/mgm-game",
+            "--account",
+            "sandbox-smb"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "forward", "3000", "3000"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "open-vm-lite",
+            "forward",
+            "-p",
+            "3000:3000",
+            "-p",
+            "8080:8080"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "remount"]).is_ok());
+        assert!(Cli::try_parse_from(["open-vm-lite", "config", "-f", "composer.yml"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "open-vm-lite",
+            "up",
+            "-f",
+            "composer.yml",
+            "--no-forward",
+            "--no-vscode"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["open-vm-lite", "code", "--status", "--unregister"]).is_err());
         assert!(Cli::try_parse_from(["open-vm-lite", "code", "--open", "--unregister"]).is_err());
     }
