@@ -5,7 +5,7 @@ use anyhow::{bail, Result};
 mod system;
 #[cfg(windows)]
 pub use system::preflight;
-pub use system::preflight_deferred;
+pub use system::{preflight_deferred, prepare_runtime};
 
 #[cfg(windows)]
 mod ip;
@@ -16,17 +16,25 @@ mod windows_host;
 #[cfg(windows)]
 mod wmi;
 #[cfg(windows)]
-pub(crate) use legacy::owned_network as legacy_network;
+pub(crate) mod worker;
+#[cfg(windows)]
+pub(crate) use legacy::{owned_network as legacy_network, worker as legacy_worker};
 #[cfg(windows)]
 pub use windows_host::{
-    allocate_network, doctor, network_cleanup, network_host, network_preflight, share,
-    ssh_preflight, unshare,
+    allocate_network, doctor, network_cleanup, network_diagnostics, network_host,
+    network_preflight, share, ssh_preflight, unshare,
 };
+
+#[cfg(windows)]
+pub(crate) use windows_host::nat_worker;
 
 #[cfg(not(windows))]
 mod unsupported {
     use super::*;
     pub fn allocate_network(_: &mut Network, _: bool) -> Result<()> {
+        bail!("Host networking requires Windows")
+    }
+    pub fn network_diagnostics() -> Result<serde_json::Value> {
         bail!("Host networking requires Windows")
     }
     pub fn doctor() -> Result<String> {
@@ -236,6 +244,46 @@ fn select_legacy_network(
     Ok(owned)
 }
 
+/// HCN v2 is authoritative for NAT/ICS discovery. NAT is zero-valued
+/// and may be omitted by the Windows serializer. Unknown types fail closed.
+#[cfg(any(windows, test))]
+fn select_hcn_nat(n: &Network, rows: &[serde_json::Value]) -> Result<Option<serde_json::Value>> {
+    let mut owned = None;
+    for row in rows {
+        let id = row["ID"].as_str().unwrap_or("").trim_matches(['{', '}']);
+        if !crate::hcs::network::valid_guid(id) {
+            bail!("Invalid HCN network identity");
+        }
+        let kind = row.get("Type");
+        let nat = kind.is_none()
+            || kind
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("NAT"))
+            || kind.and_then(serde_json::Value::as_u64) == Some(0);
+        let known_non_nat = kind.and_then(serde_json::Value::as_str).is_some_and(|s| {
+            [
+                "Internal",
+                "Transparent",
+                "L2Bridge",
+                "L2Tunnel",
+                "Overlay",
+                "Private",
+            ]
+            .iter()
+            .any(|t| s.eq_ignore_ascii_case(t))
+        });
+        if id.eq_ignore_ascii_case(&n.network_id) {
+            if row["Name"] != n.name || row["Owner"] != n.name || !nat || owned.is_some() {
+                bail!("HCN NAT ownership/type mismatch");
+            }
+            owned = Some(row.clone());
+        } else if !known_non_nat {
+            bail!("Foreign or unrecognized HCN NAT/ICS network: {}. Stop/down its owning sandbox before retrying; no foreign resources changed.",row["Name"]);
+        }
+    }
+    Ok(owned)
+}
+
 #[cfg(any(windows, test))]
 fn tolerated_nat_provider_error(hr: u32) -> bool {
     hr == 0x80041013
@@ -254,7 +302,7 @@ fn validate_share(n: &Network, name: &str) -> Result<()> {
 }
 
 #[cfg(any(windows, test))]
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Nat {
     name: String,
     prefix: String,
@@ -274,7 +322,7 @@ fn validate_nats<'a>(
             || !(nat.name == n.name || legacy_nat_name == Some(nat.name.as_str()))
             || owned.is_some()
         {
-            bail!("Foreign, duplicate or mismatched NAT configuration: {} [{}]. Refusing to alter it.", nat.name, nat.prefix);
+            bail!("Foreign, duplicate or mismatched NAT configuration: {} [{}]. Windows supports a single standalone NAT prefix. Stop/down the owning sandbox using its original --home (or run network-doctor if owner is unknown). Refusing to alter it.", nat.name, nat.prefix);
         }
         owned = Some(nat);
     }
@@ -400,6 +448,31 @@ mod tests {
         assert_eq!(decode(json!([owned]).to_string().into()).unwrap().len(), 1);
         assert!(tolerated_nat_provider_error(0x80041013));
         assert!(!tolerated_nat_provider_error(0x80070005));
+    }
+    #[test]
+    fn hcn_nat_guard_does_not_require_legacy_hns() {
+        let n = network();
+        let owned = serde_json::json!({"ID":n.network_id,"Name":n.name,"Owner":n.name});
+        assert!(select_hcn_nat(&n, &[]).unwrap().is_none());
+        assert!(select_hcn_nat(&n, std::slice::from_ref(&owned))
+            .unwrap()
+            .is_some());
+        let mut foreign = serde_json::json!({"ID":"11111111-1111-4111-8111-111111111111","Name":"Foreign","Type":"Internal"});
+        assert!(select_hcn_nat(&n, &[foreign.clone()]).unwrap().is_none());
+        for kind in [
+            serde_json::json!("NAT"),
+            serde_json::json!("ICS"),
+            serde_json::json!("Unknown"),
+            serde_json::json!(null),
+        ] {
+            foreign["Type"] = kind;
+            assert!(select_hcn_nat(&n, &[foreign.clone()]).is_err());
+        }
+        foreign.as_object_mut().unwrap().remove("Type");
+        assert!(select_hcn_nat(&n, &[foreign]).is_err());
+        let mut bad = owned.clone();
+        bad["Owner"] = "Other".into();
+        assert!(select_hcn_nat(&n, &[bad]).is_err());
     }
     #[test]
     fn foreign_nat_and_share_are_rejected() {

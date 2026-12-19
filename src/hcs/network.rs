@@ -95,7 +95,8 @@ fn verify_network(v: &Value, n: &Network, legacy: bool) -> anyhow::Result<()> {
     // HCN omits the zero-valued NAT network type (see Microsoft hcsshim).
     // HNS v1 supplies a textual Type; do not default its missing value.
     let matches_type = if n.hns_nat {
-        kind.is_some_and(|t| t.eq_ignore_ascii_case("NAT")) || (!legacy && v.get("Type").is_none())
+        kind.is_some_and(|t| t.eq_ignore_ascii_case("NAT"))
+            || (!legacy && (v.get("Type").is_none() || v["Type"].as_u64() == Some(0)))
     } else {
         kind.is_some_and(|t| t.eq_ignore_ascii_case("Internal"))
     };
@@ -122,29 +123,48 @@ fn verify_network(v: &Value, n: &Network, legacy: bool) -> anyhow::Result<()> {
 #[cfg(any(windows, test))]
 fn management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
     verify_network(v, n, false)?;
-    management_allocators(v)
+    management_allocators(v, n)
 }
 
 #[cfg(any(windows, test))]
 fn legacy_management_interface(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
     verify_network(v, n, true)?;
-    management_allocators(v)
+    management_allocators(v, n)
 }
 
 #[cfg(any(windows, test))]
-fn management_allocators(v: &Value) -> anyhow::Result<Option<String>> {
+fn management_allocators(v: &Value, n: &Network) -> anyhow::Result<Option<String>> {
     use anyhow::bail;
     let mut ids = Vec::new();
-    for path in [
-        "/Health/Extra/Resources/Allocators",
-        "/Resources/Allocators",
-    ] {
-        let Some(allocators) = v.pointer(path).and_then(Value::as_array) else {
-            continue;
-        };
+    let extra = v
+        .pointer("/Health/Extra")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let arrays = [
+        v.pointer("/Health/Extra/Resources/Allocators"),
+        v.pointer("/Resources/Allocators"),
+        extra
+            .as_ref()
+            .and_then(|v| v.pointer("/Resources/Allocators")),
+    ];
+    for allocators in arrays.into_iter().flatten().filter_map(Value::as_array) {
         for a in allocators {
             if a["ManagementPort"] != true || a["Tag"] != "Host Vnic" {
                 continue;
+            }
+            if let Some(id) = a
+                .get("NetworkId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                if !id
+                    .trim_matches(['{', '}'])
+                    .eq_ignore_ascii_case(&n.network_id)
+                {
+                    bail!("HCN management port network ID mismatch");
+                }
             }
             let mut found = false;
             for key in ["InterfaceGuid", "AdapterNetCfgInstanceId"] {
@@ -411,9 +431,11 @@ mod windows {
             let mut e = ptr::null_mut();
             let f = if endpoint { self.qe } else { self.qn };
             let hr = unsafe { f(h.h, wide(query_schema()).as_ptr(), &mut props, &mut e) };
-            let props = take(props);
             result("HcnQuery", hr, e)?;
-            Ok(serde_json::from_str(&props)?)
+            if props.is_null() {
+                bail!("HcnQuery returned no properties");
+            }
+            serde_json::from_str(&take(props)).context("Decode HCN properties")
         }
         fn verify(&self, h: &Guard, name: &str, endpoint: bool, network_id: &str) -> Result<()> {
             let v = self.query(h, endpoint)?;
@@ -437,7 +459,7 @@ mod windows {
             result("HcnDelete", hr, e)
         }
     }
-    pub fn all_networks() -> Result<Vec<Value>> {
+    fn all_networks_native() -> Result<Vec<Value>> {
         let a = Api::load()?;
         type Enumerate = unsafe extern "system" fn(*const u16, *mut Error, *mut Error) -> Hr;
         let p = unsafe { GetProcAddress(a._dll.0, c"HcnEnumerateNetworks".as_ptr()) };
@@ -454,8 +476,11 @@ mod windows {
                 &mut error,
             )
         };
-        let output = take(output);
         result("HcnEnumerateNetworks", hr, error)?;
+        if output.is_null() {
+            bail!("HcnEnumerateNetworks returned no result");
+        }
+        let output = take(output);
         let ids: Vec<String> =
             serde_json::from_str(&output).context("Decode HCN network enumeration")?;
         let mut networks = Vec::with_capacity(ids.len());
@@ -467,6 +492,15 @@ mod windows {
             networks.push(a.query(&handle, false)?);
         }
         Ok(networks)
+    }
+    pub fn all_networks() -> Result<Vec<Value>> {
+        crate::host::worker::query("internal-hcn-query", "HCN inventory", 30)
+    }
+    pub fn inventory_worker() -> Result<()> {
+        crate::host::worker::disable_error_dialogs();
+        eprintln!("[HCN] Enumerating networks");
+        println!("{}", serde_json::to_string(&all_networks_native()?)?);
+        Ok(())
     }
     pub fn new_network(internet: bool) -> Result<Network> {
         let network_id = Guid::random()?.text();
@@ -626,8 +660,8 @@ mod windows {
 }
 #[cfg(windows)]
 pub use windows::{
-    all_networks, check, ensure, exists, fresh_endpoint, host_interface, inspect, new_id,
-    new_network, remove, remove_endpoint,
+    all_networks, check, ensure, exists, fresh_endpoint, host_interface, inspect, inventory_worker,
+    new_id, new_network, remove, remove_endpoint,
 };
 
 #[cfg(test)]
@@ -650,6 +684,19 @@ mod tests {
         ]}}}});
         (n, v)
     }
+    #[test]
+    fn serialized_hcn_health_and_port_network_identity() {
+        let (n, mut v) = fixture();
+        let extra = v["Health"]["Extra"].clone();
+        v["Health"]["Extra"] = extra.to_string().into();
+        assert!(management_interface(&v, &n).unwrap().is_some());
+        let mut wrong = extra;
+        wrong["Resources"]["Allocators"][0]["NetworkId"] =
+            "11111111-1111-4111-8111-111111111111".into();
+        v["Health"]["Extra"] = wrong.to_string().into();
+        assert!(management_interface(&v, &n).is_err());
+    }
+
     #[test]
     fn management_guid_ignores_truncated_adapter_name() {
         let (n, v) = fixture();

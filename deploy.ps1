@@ -6,7 +6,7 @@
     Place this script beside open-vm-lite.exe and debian12.vhdx.
     Run as Administrator. No automatic restart, deletion, or forced stop.
     New serial credentials are saved in the restricted state directory.
-    HnsNat is experimental and must be explicitly selected.
+    Auto prefers WinNAT and may select experimental HNS NAT for the known provider failure.
 #>
 [CmdletBinding()]
 param(
@@ -187,9 +187,13 @@ if ($Network -ne 'ConsoleOnly') {
 
 Write-Host '[5/5] Register VS Code Remote SSH'
 if ($Network -ne 'ConsoleOnly' -and -not $SkipCode) {
-    Invoke-VM -Arguments @('code')
-    Invoke-VM -Arguments @('code','--status')
-    Write-Host 'Open VS Code as your normal Windows user and connect to open-vm-lite.'
+    try {
+        Invoke-VM -Arguments @('code')
+        $registration = (Invoke-VM -Arguments @('code','--status') | Out-String) | ConvertFrom-Json
+        Write-Host "Open VS Code as your normal Windows user and connect to $($registration.alias)."
+    } catch {
+        Write-Warning "Optional VS Code registration failed: $($_.Exception.Message). The VM is running; use shell, or retry code --alias with a free name."
+    }
 } else {
     Write-Host 'SSH registration skipped.'
 }

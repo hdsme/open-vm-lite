@@ -112,36 +112,131 @@ fn nat_session() -> Result<Wmi> {
     Wmi::connect(r"ROOT\StandardCimv2")
 }
 
-fn legacy_nat(n: &Network) -> Result<Option<Value>> {
-    super::select_legacy_network(n, legacy::networks()?, true)
+#[derive(serde::Serialize, serde::Deserialize)]
+struct NatInventory {
+    instances: Option<Vec<Nat>>,
+    provider_load_failure: bool,
+    error: Option<String>,
+}
+pub(crate) fn nat_worker() -> Result<()> {
+    super::worker::disable_error_dialogs();
+    eprintln!("[WinNAT] Query MSFT_NetNat");
+    let inventory = match (|| -> Result<Vec<Nat>> {
+        let wmi = nat_session()?;
+        // Flatten provider errors before apartment shutdown.
+        read_nats(&wmi).map_err(|e| {
+            if wmi::provider_load_failure(&e) {
+                anyhow::Error::new(wmi::ComFailure(0x80041013))
+            } else {
+                anyhow::anyhow!("{e:#}")
+            }
+        })
+    })() {
+        Ok(rows) => NatInventory {
+            instances: Some(rows),
+            provider_load_failure: false,
+            error: None,
+        },
+        Err(e) => NatInventory {
+            instances: None,
+            provider_load_failure: wmi::provider_load_failure(&e),
+            error: Some(format!("{e:#}")),
+        },
+    };
+    println!("{}", serde_json::to_string(&inventory)?);
+    Ok(())
+}
+
+fn nat_inventory() -> Result<Vec<Nat>> {
+    // Cache only the exact known provider failure for the current CLI process;
+    // successful results are always refreshed to detect foreign NAT changes.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+    if UNAVAILABLE.load(Ordering::Relaxed) {
+        return Err(wmi::ComFailure(0x80041013).into());
+    }
+    let response: NatInventory =
+        super::worker::query("internal-nat-query", "WinNAT inventory", 45)?;
+    match response {
+        NatInventory {
+            instances: Some(rows),
+            provider_load_failure: false,
+            error: None,
+        } => Ok(rows),
+        NatInventory {
+            instances: None,
+            provider_load_failure: true,
+            ..
+        } => {
+            UNAVAILABLE.store(true, Ordering::Relaxed);
+            Err(wmi::ComFailure(0x80041013).into())
+        }
+        other => bail!(
+            "WinNAT inventory failed: {}",
+            other
+                .error
+                .unwrap_or_else(|| "invalid worker response".into())
+        ),
+    }
+}
+
+/// Read-only inventory; provider failures remain distinguishable from an empty list.
+pub fn network_diagnostics() -> Result<Value> {
+    admin()?;
+    let hcn = match crate::hcs::network::all_networks() {
+        Ok(rows) => json!({"available":true,"networks":rows}),
+        Err(e) => json!({"available":false,"error":format!("{e:#}")}),
+    };
+    let nat = match nat_inventory() {
+        Ok(rows) => {
+            json!({"available":true,"instances":rows.iter().map(|n|json!({"name":n.name,"prefix":n.prefix})).collect::<Vec<_>>()})
+        }
+        Err(e) => {
+            json!({"available":false,"error":format!("{e:#}"),"provider_load_failure":wmi::provider_load_failure(&e)})
+        }
+    };
+    Ok(
+        json!({"hcn":hcn,"winnat":nat,"note":"Read-only; stop/down a conflicting sandbox using its original state home. No network resources changed."}),
+    )
 }
 
 fn check_hns_nat(n: &Network) -> Result<()> {
-    let owned = legacy_nat(n)?;
-    let result = (|| -> Result<Vec<Nat>> {
-        let wmi = nat_session()?;
-        read_nats(&wmi)
-    })();
+    // Never invoke the undocumented HNSCall in the main process. HCN v2 is
+    // available on build 17763 and can identify foreign NAT/ICS networks.
+    let owned = super::select_hcn_nat(n, &crate::hcs::network::all_networks()?)?;
+    let result = nat_inventory();
     let nats = match result {
         Ok(nats) => nats,
         Err(e) if wmi::provider_load_failure(&e) => return Ok(()),
         Err(e) => return Err(e),
     };
     if !nats.is_empty() && owned.is_none() {
-        bail!("Foreign or unverifiable standalone NAT configuration");
+        bail!("Foreign or unverifiable standalone NAT configuration; stop/down the owning sandbox before retrying");
     }
-    validate_nats(n, &nats, owned.as_ref().and_then(|v| v["NatName"].as_str()))?;
+    // Only the optional NAT-name correlation for a verified existing network
+    // needs legacy metadata. It runs in an isolated, read-only worker.
+    let legacy_name = if nats.iter().any(|nat| nat.name != n.name) {
+        match owned.as_ref().and_then(|row| row["NatName"].as_str()) {
+            Some(name) => Some(name.to_owned()),
+            None => legacy::owned_network(n)?["NatName"]
+                .as_str()
+                .map(str::to_owned),
+        }
+    } else {
+        None
+    };
+    validate_nats(n, &nats, legacy_name.as_deref())?;
     Ok(())
 }
 
 fn check_winnat(n: &Network, create: bool) -> Result<()> {
-    let wmi = nat_session()?;
-    let nats=read_nats(&wmi).map_err(|e| {
+    let nats=nat_inventory().map_err(|e| {
         if wmi::provider_load_failure(&e) {
             e.context("NetNat CIM provider unavailable (0x80041013). Use init --offline or explicitly test --hns-nat")
         } else {e}
     })?;
     if validate_nats(n, &nats, None)?.is_none() && create {
+        let wmi = nat_session()?;
         // Use create-only WMI instance semantics; never update or replace an existing NAT.
         // Provider-specific creation still requires Windows runtime validation.
         wmi.create(
@@ -151,7 +246,7 @@ fn check_winnat(n: &Network, create: bool) -> Result<()> {
                 ("InternalIPInterfaceAddressPrefix", Variant::text(&n.subnet)),
             ],
         )?;
-        let created = read_nats(&wmi)?;
+        let created = nat_inventory()?;
         if validate_nats(n, &created, None)?.is_none() {
             bail!("WinNAT creation did not produce the expected instance");
         }
@@ -174,10 +269,7 @@ pub fn allocate_network(n: &mut Network, allow_fallback: bool) -> Result<()> {
     occupied.extend(super::network_prefixes(&networks)?);
     // Include standalone NAT prefixes even when the corresponding NIC is down.
     if n.internet {
-        let result = (|| -> Result<Vec<Nat>> {
-            let wmi = nat_session()?;
-            read_nats(&wmi)
-        })();
+        let result = nat_inventory();
         match result {
             Ok(nats) => {
                 for nat in nats {
@@ -197,6 +289,7 @@ pub fn allocate_network(n: &mut Network, allow_fallback: bool) -> Result<()> {
     }
     let seed = u32::from_str_radix(&n.network_id[..8], 16)?;
     n.subnet = super::choose_subnet(&occupied, seed)?;
+    eprintln!("[Network] Validate allocated subnet {}", n.subnet);
     network_preflight(n, "")?;
     eprintln!(
         "Selected {}: host {}, guest {}, backend {}",
@@ -262,14 +355,15 @@ pub fn network_cleanup(n: &Network) -> Result<()> {
     if !n.internet || n.hns_nat {
         return Ok(());
     }
-    let wmi = nat_session()?;
-    let nats = read_nats(&wmi)?;
+    let nats = nat_inventory()?;
     let owned: Vec<_> = nats.iter().filter(|v| v.name == n.name).collect();
     if owned.len() > 1 || owned.first().is_some_and(|v| v.prefix != n.subnet) {
         bail!("Managed NAT prefix or identity mismatch; refusing deletion");
     }
     if let Some(nat) = owned.first() {
-        wmi.delete(&nat.path)?;
+        super::assert_network_prefixes(n, &crate::hcs::network::all_networks()?)?;
+        crate::hcs::network::exists(n)?;
+        nat_session()?.delete(&nat.path)?;
     }
     Ok(())
 }
